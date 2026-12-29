@@ -1,0 +1,205 @@
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+
+export interface Server {
+  slug: string;
+  name: string;
+  description: string;
+  url: string;
+  tags: string[];
+  /** Name of the credential header sent upstream. The value is never returned. */
+  authHeader?: string;
+  enabled: boolean;
+  health: "unknown" | "healthy" | "unhealthy";
+  lastError?: string;
+  lastCheckedAt?: string;
+  latencyMs: number;
+  /** Fraction of health checks that passed, 0 to 1. */
+  availability: number;
+  toolCount: number;
+  /** Tools that are blocked until approved. */
+  reviewCount: number;
+  createdAt: string;
+  /** After a registration or sync: tools the hub cannot offer, and why. */
+  skippedTools?: string[];
+}
+
+export interface ServerInput {
+  slug: string;
+  url: string;
+  name?: string;
+  description?: string;
+  tags?: string[];
+  auth?: { header: string; value: string };
+}
+
+export type ServerUpdate = Partial<Omit<ServerInput, "slug">> & { enabled?: boolean };
+
+export interface Tool {
+  server: string;
+  name: string;
+  description: string;
+  /** The MCP tool definition, as the server lists it now. */
+  definition: { name: string; inputSchema: unknown; [key: string]: unknown };
+  hash: string;
+  state: "approved" | "new" | "changed";
+}
+
+export interface Agent {
+  name: string;
+  ratePerMinute: number;
+  createdAt: string;
+  /** Server slug to allowed tools; ["*"] is every approved tool. */
+  grants: Record<string, string[]>;
+}
+
+export type CallStatus = "ok" | "tool_error" | "upstream_error" | "denied" | "rate_limited";
+
+export interface Call {
+  id: number;
+  at: string;
+  agent: string;
+  server: string;
+  tool: string;
+  status: CallStatus;
+  latencyMs: number;
+  error?: string;
+}
+
+export interface Stats {
+  servers: number;
+  healthyServers: number;
+  tools: number;
+  toolsNeedReview: number;
+  agents: number;
+  calls24h: number;
+  failed24h: number;
+  blocked24h: number;
+  p95LatencyMs24h: number;
+}
+
+export class McpHubError extends Error {
+  override name = "McpHubError";
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+/** Client for the admin API. It holds the admin token: never ship it to an agent. */
+export class McpHubAdmin {
+  readonly #baseUrl: string;
+  readonly #token: string;
+
+  constructor(options: { baseUrl: string; token: string }) {
+    this.#baseUrl = options.baseUrl.replace(/\/+$/, "");
+    this.#token = options.token;
+  }
+
+  stats(): Promise<Stats> {
+    return this.#request("GET", "stats");
+  }
+
+  /** Search servers by name, description, tag or the tools they offer. */
+  servers(query = ""): Promise<Server[]> {
+    return this.#request("GET", `servers${search({ q: query })}`);
+  }
+  server(slug: string): Promise<Server> {
+    return this.#request("GET", path`servers/${slug}`);
+  }
+  /** Register a server and list its tools. Check `health` on the result. */
+  registerServer(input: ServerInput): Promise<Server> {
+    return this.#request("POST", "servers", input);
+  }
+  updateServer(slug: string, update: ServerUpdate): Promise<Server> {
+    return this.#request("PATCH", path`servers/${slug}`, update);
+  }
+  deleteServer(slug: string): Promise<void> {
+    return this.#request("DELETE", path`servers/${slug}`);
+  }
+  syncServer(slug: string): Promise<Server> {
+    return this.#request("POST", path`servers/${slug}/sync`);
+  }
+
+  tools(filter: { server?: string; q?: string } = {}): Promise<Tool[]> {
+    return this.#request("GET", `tools${search(filter)}`);
+  }
+  /** Approve the definition you hold. Fails with 409 if it has changed since. */
+  approveTool(tool: Pick<Tool, "server" | "name" | "hash">): Promise<void> {
+    return this.#request("POST", path`servers/${tool.server}/tools/${tool.name}/approve`, { hash: tool.hash });
+  }
+
+  agents(): Promise<Agent[]> {
+    return this.#request("GET", "agents");
+  }
+  /** The API key is returned once and cannot be read again. */
+  createAgent(input: { name: string; ratePerMinute?: number }): Promise<Agent & { apiKey: string }> {
+    return this.#request("POST", "agents", input);
+  }
+  rotateAgentKey(name: string): Promise<Agent & { apiKey: string }> {
+    return this.#request("POST", path`agents/${name}/rotate-key`);
+  }
+  deleteAgent(name: string): Promise<void> {
+    return this.#request("DELETE", path`agents/${name}`);
+  }
+  /** Replace what an agent may call on a server: ["*"] for all, [] for none. */
+  setGrants(agent: string, server: string, tools: string[]): Promise<Agent> {
+    return this.#request("PUT", path`agents/${agent}/grants/${server}`, { tools });
+  }
+
+  /** The call log, newest first. Pass the last id as `before` for the next page. */
+  calls(
+    filter: { agent?: string; server?: string; status?: CallStatus; limit?: number; before?: number } = {},
+  ): Promise<Call[]> {
+    return this.#request("GET", `calls${search(filter)}`);
+  }
+
+  async #request<T>(method: string, route: string, body?: unknown): Promise<T> {
+    const res = await fetch(`${this.#baseUrl}/api/${route}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${this.#token}`,
+        ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    const text = await res.text();
+    if (!res.ok) {
+      let message = text || res.statusText;
+      try {
+        message = JSON.parse(text).error ?? message;
+      } catch {
+        // Not from the hub: a proxy's error page, say.
+      }
+      throw new McpHubError(res.status, message);
+    }
+    return (text ? JSON.parse(text) : undefined) as T;
+  }
+}
+
+/**
+ * Connect an agent. The result is a standard MCP client, so it works with any
+ * framework that accepts one. It lists only the tools this agent may call, named
+ * `<server>__<tool>`.
+ */
+export async function connectAgent(options: { baseUrl: string; apiKey: string; name?: string }): Promise<Client> {
+  const client = new Client({ name: options.name ?? "mcphub-agent", version: "0.1.0" });
+  await client.connect(
+    new StreamableHTTPClientTransport(new URL(`${options.baseUrl.replace(/\/+$/, "")}/mcp`), {
+      requestInit: { headers: { Authorization: `Bearer ${options.apiKey}` } },
+    }),
+  );
+  return client;
+}
+
+function path(parts: TemplateStringsArray, ...values: string[]): string {
+  return String.raw({ raw: parts }, ...values.map(encodeURIComponent));
+}
+
+function search(params: Record<string, string | number | undefined>): string {
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== "") q.set(k, String(v));
+  return q.size ? `?${q}` : "";
+}

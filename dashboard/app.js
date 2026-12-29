@@ -1,0 +1,241 @@
+// The dashboard. Server names, tool descriptions and log entries come from third
+// parties, so everything is inserted as text: el() has no way to add HTML.
+
+const $ = (id) => document.getElementById(id);
+const TOKEN = "mcphub-admin-token"; // sessionStorage: gone when the tab closes
+
+function el(tag, props = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k in node) node[k] = v;
+    else node.setAttribute(k, v);
+  }
+  node.append(...children.flat().filter((c) => c != null));
+  return node;
+}
+
+async function api(method, path, body) {
+  const res = await fetch(`/api/${path}`, {
+    method,
+    headers: { Authorization: `Bearer ${sessionStorage.getItem(TOKEN)}` },
+    body: body && JSON.stringify(body),
+  });
+  if (res.status === 204) return;
+  const data = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+  if (res.status === 401) {
+    sessionStorage.removeItem(TOKEN);
+    render();
+  }
+  if (!res.ok) throw new Error(data.error);
+  return data;
+}
+
+let noticeTimer;
+function notify(err) {
+  $("notice").textContent = err.message;
+  $("notice").hidden = false;
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => ($("notice").hidden = true), 8000);
+}
+
+const enc = encodeURIComponent;
+const when = (iso) => (iso ? new Date(iso).toLocaleString() : "never");
+
+// button runs an action, then redraws the page.
+function button(label, action, confirmText) {
+  const b = el("button", { type: "button" }, label);
+  b.onclick = async () => {
+    if (confirmText && !confirm(confirmText)) return;
+    b.disabled = true;
+    try {
+      await action();
+      await render();
+    } catch (err) {
+      notify(err);
+    } finally {
+      b.disabled = false;
+    }
+  };
+  return b;
+}
+
+function field(label, props) {
+  return el("label", {}, label, el("input", props));
+}
+
+// form calls submit with the named fields, leaving out blank ones.
+function form(fields, submitLabel, submit) {
+  const f = el("form", {}, fields, el("button", { className: "primary" }, submitLabel));
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const b = f.querySelector("button");
+    b.disabled = true;
+    try {
+      await submit(Object.fromEntries([...new FormData(f)].filter(([, v]) => v !== "")));
+    } catch (err) {
+      notify(err);
+    } finally {
+      b.disabled = false;
+    }
+  };
+  return f;
+}
+
+function table(headings, rows, empty) {
+  if (!rows.length) return el("div", { className: "scroll" }, el("p", { className: "empty" }, empty));
+  return el("div", { className: "scroll" }, el("table", {},
+    el("thead", {}, el("tr", {}, headings.map((h) => el("th", {}, h)))),
+    el("tbody", {}, rows.map((cells) => el("tr", {}, cells.map((c) => (c instanceof HTMLTableCellElement ? c : el("td", {}, c))))))));
+}
+const num = (v) => el("td", { className: "num" }, String(v));
+const note = (text) => (text ? el("p", {}, text) : null);
+
+const query = {}; // search text per page, kept across redraws
+
+function searchForm(page, placeholder) {
+  return form([field("Search", { name: "q", type: "search", placeholder, value: query[page] ?? "" })], "Search",
+    ({ q }) => { query[page] = q ?? ""; return render(); });
+}
+
+const pages = {
+  async servers() {
+    const [stats, servers] = await Promise.all([api("GET", "stats"), api("GET", `servers?q=${enc(query.servers ?? "")}`)]);
+    const stat = (label, value) => el("div", {}, el("dt", {}, label), el("dd", {}, String(value)));
+    const health = (s) => !s.enabled ? "disabled"
+      : el("span", { className: { healthy: "good", unhealthy: "bad" }[s.health] ?? "" }, s.health);
+    return [
+      el("dl", { className: "stats" },
+        stat("servers healthy", `${stats.healthyServers} / ${stats.servers}`),
+        stat("tools", stats.tools),
+        stat("tools to review", stats.toolsNeedReview),
+        stat("agents", stats.agents),
+        stat("calls, 24 h", stats.calls24h),
+        stat("failed, 24 h", stats.failed24h),
+        stat("blocked, 24 h", stats.blocked24h),
+        stat("p95 latency, 24 h", `${stats.p95LatencyMs24h} ms`)),
+      el("h2", {}, "Servers"),
+      el("details", {}, el("summary", {}, "Register a server"), form([
+        field("Slug", { name: "slug", required: true, placeholder: "crm", pattern: "[a-z0-9]([a-z0-9\\-]{0,30}[a-z0-9])?", title: "Lowercase letters, digits and hyphens" }),
+        field("URL", { name: "url", type: "url", required: true, placeholder: "https://crm.example.com/mcp" }),
+        field("Description", { name: "description" }),
+        field("Tags, comma separated", { name: "tags" }),
+        field("Credential header", { name: "header", placeholder: "Authorization" }),
+        field("Credential value", { name: "value", type: "password", autocomplete: "off", placeholder: "Bearer …" }),
+      ], "Register", async ({ tags, header, value, ...server }) => {
+        if (tags) server.tags = tags.split(",").map((t) => t.trim()).filter(Boolean);
+        if (header || value) server.auth = { header: header ?? "", value: value ?? "" };
+        const created = await api("POST", "servers", server);
+        await render();
+        if (created.health !== "healthy") notify(new Error(`Registered, but unreachable: ${created.lastError}`));
+        else if (created.skippedTools) notify(new Error(`Skipped tools: ${created.skippedTools.join("; ")}`));
+      })),
+      searchForm("servers", "name, tag or tool"),
+      table(["Server", "Health", "Availability", "Latency", "Tools", "Checked", ""], servers.map((s) => [
+        el("td", {}, el("strong", {}, s.slug), s.tags.length ? ` ${s.tags.join(", ")}` : "", note(s.description), note(s.url)),
+        el("td", {}, health(s), s.enabled ? note(s.lastError) : null),
+        num(s.lastCheckedAt ? `${(s.availability * 100).toFixed(1)}%` : "–"),
+        num(s.lastCheckedAt ? `${s.latencyMs} ms` : "–"),
+        el("td", { className: "num" }, String(s.toolCount), s.reviewCount ? el("p", {}, `${s.reviewCount} to review`) : null),
+        when(s.lastCheckedAt),
+        el("div", { className: "actions" },
+          button("Sync", () => api("POST", `servers/${enc(s.slug)}/sync`)),
+          button(s.enabled ? "Disable" : "Enable", () => api("PATCH", `servers/${enc(s.slug)}`, { enabled: !s.enabled })),
+          button("Delete", () => api("DELETE", `servers/${enc(s.slug)}`), `Delete ${s.slug} and every grant to it?`)),
+      ]), query.servers ? "Nothing matches." : "No servers yet. Register one above."),
+    ];
+  },
+
+  async tools() {
+    const tools = await api("GET", `tools?q=${enc(query.tools ?? "")}`);
+    tools.sort((a, b) => (a.state === "approved") - (b.state === "approved")); // reviews first
+    return [
+      el("h2", {}, "Tools"),
+      searchForm("tools", "name or description"),
+      table(["Tool", "State", "Definition", ""], tools.map((t) => [
+        el("td", {}, el("strong", {}, `${t.server}__${t.name}`), note(t.description)),
+        el("span", { className: t.state === "approved" ? "good" : "warn" }, t.state),
+        el("details", { open: t.state !== "approved" }, el("summary", {}, "JSON"), el("pre", {}, JSON.stringify(t.definition, null, 2))),
+        t.state === "approved" ? "" : button("Approve", () => api("POST", `servers/${enc(t.server)}/tools/${enc(t.name)}/approve`, { hash: t.hash })),
+      ]), query.tools ? "Nothing matches." : "No tools yet. Register a server first."),
+    ];
+  },
+
+  async agents() {
+    const [agents, servers] = await Promise.all([api("GET", "agents"), api("GET", "servers")]);
+    const showKey = (a) => { freshKey = a; };
+    const key = freshKey;
+    return [
+      el("h2", {}, "Agents"),
+      key && el("div", { className: "key" }, `API key for ${key.name}. Copy it now, it is not shown again: `, el("code", {}, key.apiKey)),
+      form([
+        field("Name", { name: "name", required: true, placeholder: "support-agent" }),
+        field("Calls per minute", { name: "rate", type: "number", min: 1, value: 60, required: true }),
+      ], "Create agent", async ({ name, rate }) => {
+        showKey(await api("POST", "agents", { name, ratePerMinute: Number(rate) }));
+        await render();
+      }),
+      table(["Agent", "Calls/min", "May call", ""], agents.map((a) => [
+        el("strong", {}, a.name),
+        num(a.ratePerMinute),
+        el("td", {}, Object.entries(a.grants).map(([s, tools]) => el("div", {}, `${s}: ${tools.includes("*") ? "all approved tools" : tools.join(", ")}`)),
+          servers.length ? el("details", {}, el("summary", {}, "Change access"), form([
+            el("label", {}, "Server", el("select", { name: "server" }, servers.map((s) => el("option", {}, s.slug)))),
+            field("Tools: * for all, blank for none", { name: "tools", placeholder: "lookup_customer, …" }),
+          ], "Save", async ({ server, tools = "" }) => {
+            await api("PUT", `agents/${enc(a.name)}/grants/${enc(server)}`, { tools: tools.split(",").map((t) => t.trim()).filter(Boolean) });
+            await render();
+          })) : null),
+        el("div", { className: "actions" },
+          button("New key", async () => showKey(await api("POST", `agents/${enc(a.name)}/rotate-key`)), `Replace the key for ${a.name}? The old one stops working at once.`),
+          button("Delete", async () => { await api("DELETE", `agents/${enc(a.name)}`); if (key?.name === a.name) freshKey = null; }, `Delete ${a.name}? Its key stops working at once.`)),
+      ]), "No agents yet. Create one above."),
+    ];
+  },
+
+  async calls() {
+    const status = query.calls ?? "";
+    const calls = await api("GET", `calls?status=${enc(status)}`);
+    const select = el("select", { name: "status" }, ["", "ok", "tool_error", "upstream_error", "denied", "rate_limited"]
+      .map((s) => el("option", { value: s, selected: s === status }, s || "any")));
+    return [
+      el("h2", {}, "Calls"),
+      form([el("label", {}, "Status", select)], "Filter", ({ status: s }) => { query.calls = s ?? ""; return render(); }),
+      table(["Time", "Agent", "Tool", "Status", "Latency"], calls.map((c) => [
+        num(when(c.at)), c.agent, `${c.server}__${c.tool}`,
+        el("td", {}, el("span", { className: { ok: "good", tool_error: "bad", upstream_error: "bad" }[c.status] ?? "warn" }, c.status), note(c.error)),
+        num(`${c.latencyMs} ms`),
+      ]), "No calls to show."),
+      calls.length === 100 ? el("p", {}, "Showing the latest 100. The API can page further back.") : null,
+    ];
+  },
+};
+
+let freshKey = null; // stays on the agents page until you leave it
+
+function signIn() {
+  return [el("h2", {}, "Sign in"), form(
+    [field("Admin token", { name: "token", type: "password", required: true, autocomplete: "current-password" })],
+    "Sign in", ({ token }) => { sessionStorage.setItem(TOKEN, token); return render(); })];
+}
+
+let drawing = 0;
+async function render() {
+  const mine = ++drawing;
+  const signedIn = sessionStorage.getItem(TOKEN) !== null;
+  $("nav").hidden = $("sign-out").hidden = !signedIn;
+  const page = location.hash.slice(1) in pages ? location.hash.slice(1) : "servers";
+  for (const a of $("nav").children) {
+    if (a.hash === `#${page}`) a.setAttribute("aria-current", "page");
+    else a.removeAttribute("aria-current");
+  }
+  try {
+    const content = signedIn ? await pages[page]() : signIn();
+    if (mine === drawing) $("main").replaceChildren(...content.filter(Boolean)); // else a newer page won
+  } catch (err) {
+    notify(err);
+  }
+}
+
+$("sign-out").onclick = () => { sessionStorage.removeItem(TOKEN); freshKey = null; render(); };
+addEventListener("hashchange", () => { freshKey = null; $("notice").hidden = true; render(); });
+render();

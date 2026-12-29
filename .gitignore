@@ -1,0 +1,8 @@
+node_modules/
+dist/
+/mcphub
+/demo-server
+*.db
+*.db-shm
+*.db-wal
+.env

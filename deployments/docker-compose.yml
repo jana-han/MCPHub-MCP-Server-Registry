@@ -1,0 +1,16 @@
+name: mcphub
+services:
+  mcphub:
+    build: { context: .., dockerfile: deployments/Dockerfile, target: mcphub }
+    environment:
+      MCPHUB_ADMIN_TOKEN: ${MCPHUB_ADMIN_TOKEN:?run openssl rand -hex 32}
+      MCPHUB_SECRET_KEY: ${MCPHUB_SECRET_KEY:?run openssl rand -hex 32}
+    # Loopback only. Put a TLS reverse proxy in front before exposing it.
+    ports: ["127.0.0.1:8080:8080"]
+    volumes: ["data:/data"]
+    restart: unless-stopped
+  # Try it: register http://demo-server:9000/mcp
+  demo-server:
+    build: { context: .., dockerfile: deployments/Dockerfile, target: demo-server }
+volumes:
+  data:

@@ -1,0 +1,59 @@
+CREATE TABLE IF NOT EXISTS servers (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  slug            TEXT NOT NULL UNIQUE,
+  name            TEXT NOT NULL,
+  description     TEXT NOT NULL,
+  url             TEXT NOT NULL,
+  tags            TEXT NOT NULL,             -- JSON array of strings
+  auth_header     TEXT NOT NULL DEFAULT '',
+  auth_value      BLOB,                      -- AES-256-GCM sealed
+  enabled         INTEGER NOT NULL DEFAULT 1,
+  synced          INTEGER NOT NULL DEFAULT 0, -- 1 once tools were first listed
+  health          TEXT NOT NULL DEFAULT 'unknown',
+  last_error      TEXT NOT NULL DEFAULT '',
+  last_checked_at INTEGER,                   -- unix milliseconds
+  latency_ms      INTEGER NOT NULL DEFAULT 0,
+  checks_total    INTEGER NOT NULL DEFAULT 0,
+  checks_ok       INTEGER NOT NULL DEFAULT 0,
+  created_at      INTEGER NOT NULL
+);
+
+-- A tool is callable only while approved_hash = hash.
+CREATE TABLE IF NOT EXISTS tools (
+  server_id     INTEGER NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+  name          TEXT NOT NULL,
+  description   TEXT NOT NULL,
+  definition    TEXT NOT NULL,               -- latest MCP tool definition, JSON
+  hash          TEXT NOT NULL,               -- SHA-256 of definition
+  approved_hash TEXT,                        -- NULL when never approved
+  PRIMARY KEY (server_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS agents (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  name            TEXT NOT NULL UNIQUE,
+  key_hash        BLOB NOT NULL UNIQUE,      -- SHA-256 of the API key
+  rate_per_minute INTEGER NOT NULL,
+  created_at      INTEGER NOT NULL
+);
+
+-- tool = '*' grants every approved tool on the server.
+CREATE TABLE IF NOT EXISTS grants (
+  agent_id  INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  server_id INTEGER NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+  tool      TEXT NOT NULL,
+  PRIMARY KEY (agent_id, server_id, tool)
+);
+
+-- Names, not foreign keys: the log outlives the agents and servers in it.
+CREATE TABLE IF NOT EXISTS calls (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  at         INTEGER NOT NULL,
+  agent      TEXT NOT NULL,
+  server     TEXT NOT NULL,
+  tool       TEXT NOT NULL,
+  status     TEXT NOT NULL,
+  latency_ms INTEGER NOT NULL,
+  error      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS calls_at ON calls(at);
