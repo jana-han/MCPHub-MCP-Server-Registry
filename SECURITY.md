@@ -6,5 +6,5 @@ not in a public issue. Include the steps that show the problem, such as an agent
 was not granted.
 
 The README lists the [known limits](README.md#limits), and
-[docs/architecture.md](docs/architecture.md) says what the hub enforces. Fixes are made on `main`
-until there is a first release, and then on the latest release.
+[docs/architecture.md](docs/architecture.md) says what the hub enforces. Fixes are made on the
+latest release.

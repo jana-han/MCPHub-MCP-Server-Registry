@@ -10,8 +10,8 @@ It needs no stored secrets. The binaries are not signed, so macOS and Windows wa
 
 ## Each release
 
-1. In `CHANGELOG.md`, rename `## Unreleased` to the version, such as `## 0.1.0`. That section
-   becomes the release notes.
+1. In `CHANGELOG.md`, put the changes under a heading with the version, such as `## 0.1.0`. That
+   section becomes the release notes.
 2. Merge to `main`, and wait for CI to pass.
 3. Tag that commit:
 

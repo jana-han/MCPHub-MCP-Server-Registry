@@ -51,6 +51,9 @@ Keep both values: without the secret key, stored credentials cannot be read. Ope
 slug `shop`, URL `http://demo-server:9000/mcp`. Then create an agent and grant it
 `lookup_customer`.
 
+Binaries are on the [releases page](https://github.com/jana-han/MCPHub-MCP-Server-Registry/releases),
+and the image is `ghcr.io/jana-han/mcphub`.
+
 Or run it from source, with Go 1.26 or later, and the same two variables set:
 
 ```bash

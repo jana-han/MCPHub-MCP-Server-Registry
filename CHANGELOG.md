@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.0
 
-First version:
+First release:
 
 - Register, search and check MCP servers, over streamable HTTP.
 - One `/mcp` endpoint for agents, with an API key, tool grants and a rate limit for each agent.
