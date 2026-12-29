@@ -494,3 +494,135 @@ func TestAPIRejects(t *testing.T) {
 		t.Errorf("stats = %+v", st)
 	}
 }
+
+func TestDeletedServerIsGone(t *testing.T) {
+	h, f := newHub(t), newFake(t)
+	h.register("crm", f.url)
+	key := h.agent("a", 100)
+	h.grant("a", "crm", "*")
+	s := h.connect(key)
+	call(t, s, "crm__read")
+	h.do("DELETE", "/api/servers/crm", nil, nil, 204)
+	h.do("GET", "/api/servers/crm", nil, nil, 404)
+	if got := toolNames(t, s); len(got) != 0 {
+		t.Fatalf("deleted server still offers %v", got)
+	}
+	var agents []store.Agent
+	h.do("GET", "/api/agents", nil, &agents, 200)
+	if len(agents) != 1 || len(agents[0].Grants) != 0 {
+		t.Fatalf("agents = %+v", agents)
+	}
+	if got := h.calls("server=crm"); len(got) != 1 {
+		t.Fatalf("the log lost the deleted server's calls: %+v", got)
+	}
+}
+
+func TestServerCanMoveHostWithItsCredentialResent(t *testing.T) {
+	h, from, to := newHub(t), newFake(t), newFake(t)
+	auth := m{"header": "X-Api-Key", "value": "k1"}
+	h.do("POST", "/api/servers", m{"slug": "crm", "url": from.url, "auth": auth}, nil, 200)
+	key := h.agent("a", 100)
+	h.grant("a", "crm", "*")
+	s := h.connect(key)
+	call(t, s, "crm__read")
+	h.do("PATCH", "/api/servers/crm", m{"url": to.url, "auth": m{"header": "X-Api-Key", "value": "k2"}}, nil, 200)
+	call(t, s, "crm__read")
+	if from.runs.Load() != 1 || to.runs.Load() != 1 || to.header.Load() != "k2" {
+		t.Fatalf("old host ran %d, new ran %d with %q", from.runs.Load(), to.runs.Load(), to.header.Load())
+	}
+	h.do("PATCH", "/api/servers/crm", m{"slug": "other"}, nil, 400)
+}
+
+func TestToolNameContainingTheSeparator(t *testing.T) {
+	h, f := newHub(t), newFake(t)
+	f.tool("a__b", "Awkward name")
+	h.register("crm", f.url)
+	key := h.agent("a", 100)
+	h.grant("a", "crm", "a__b")
+	if text, _ := call(t, h.connect(key), "crm__a__b"); text != "ran a__b" {
+		t.Fatalf("call = %q", text)
+	}
+	if got := h.calls(""); got[0].Server != "crm" || got[0].Tool != "a__b" {
+		t.Fatalf("log = %+v", got[0])
+	}
+}
+
+func TestInventedToolNamesAreClippedInTheLog(t *testing.T) {
+	h := newHub(t)
+	s := h.connect(h.agent("a", 100))
+	if _, err := s.CallTool(context.Background(), &mcp.CallToolParams{Name: "crm__" + strings.Repeat("é", 5000)}); err == nil {
+		t.Fatal("call succeeded")
+	}
+	if got := h.calls(""); len(got) != 1 || len(got[0].Tool) > 128 {
+		t.Fatalf("log = %+v", got)
+	}
+}
+
+func TestConcurrentCallsRespectTheRateLimit(t *testing.T) {
+	h, f := newHub(t), newFake(t)
+	h.register("crm", f.url)
+	key := h.agent("a", 10)
+	h.grant("a", "crm", "*")
+	s := h.connect(key)
+	var wg sync.WaitGroup
+	var ok atomic.Int32
+	for range 30 {
+		wg.Go(func() {
+			res, err := s.CallTool(context.Background(), &mcp.CallToolParams{Name: "crm__read"})
+			if err != nil {
+				t.Error(err)
+			} else if !res.IsError {
+				ok.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	// One more may refill if the burst takes several seconds on a slow machine.
+	if n := ok.Load(); n < 10 || n > 11 || f.runs.Load() != n {
+		t.Fatalf("%d calls allowed and %d ran, want 10", n, f.runs.Load())
+	}
+	if got := len(h.calls("")); got != 30 {
+		t.Fatalf("logged %d of 30 calls", got)
+	}
+}
+
+func TestDashboardIsServedWithAStrictPolicy(t *testing.T) {
+	h := newHub(t)
+	for path, contentType := range map[string]string{"/": "text/html", "/app.js": "text/javascript", "/style.css": "text/css"} {
+		res, err := http.Get(h.url + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		csp := res.Header.Get("Content-Security-Policy")
+		if res.StatusCode != 200 || !strings.HasPrefix(res.Header.Get("Content-Type"), contentType) ||
+			!strings.Contains(csp, "default-src 'none'") || strings.Contains(csp, "unsafe") {
+			t.Errorf("%s = %d %v", path, res.StatusCode, res.Header)
+		}
+	}
+}
+
+func TestRunChecksItsConfiguration(t *testing.T) {
+	valid := map[string]string{
+		"MCPHUB_ADMIN_TOKEN": adminToken, "MCPHUB_SECRET_KEY": strings.Repeat("ab", 32),
+		"MCPHUB_DB": filepath.Join(t.TempDir(), "x.db"), "MCPHUB_ADDR": "127.0.0.1:0",
+	}
+	for _, tc := range []struct{ name, value, want string }{
+		{"MCPHUB_ADMIN_TOKEN", "short", "MCPHUB_ADMIN_TOKEN"},
+		{"MCPHUB_SECRET_KEY", "", "secret key"},
+		{"MCPHUB_CALL_TIMEOUT", "10", "MCPHUB_CALL_TIMEOUT"},
+		{"MCPHUB_HEALTH_INTERVAL", "0s", "MCPHUB_HEALTH_INTERVAL"},
+		{"MCPHUB_LOG_RETENTION", "-1h", "MCPHUB_LOG_RETENTION"},
+		{"MCPHUB_ADDR", "nowhere:99999999", "listen"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for k, v := range valid {
+				t.Setenv(k, v)
+			}
+			t.Setenv(tc.name, tc.value)
+			if err := run(); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want one naming %q", err, tc.want)
+			}
+		})
+	}
+}

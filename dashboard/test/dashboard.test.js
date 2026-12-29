@@ -1,0 +1,125 @@
+// Drives the dashboard in Chromium against the real hub and demo server.
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, before, beforeEach, afterEach, test } from "node:test";
+import { chromium } from "playwright";
+
+const token = "dashboard-test-admin-token";
+const dir = mkdtempSync(join(tmpdir(), "mcphub-ui-"));
+const children = [];
+let hub, demo, browser, page, problems;
+
+const freePort = () => new Promise((resolve) => {
+  const s = createServer().listen(0, "127.0.0.1", () => {
+    const { port } = s.address();
+    s.close(() => resolve(port));
+  });
+});
+
+async function api(method, path, body) {
+  const res = await fetch(`${hub}/api/${path}`, {
+    method, headers: { Authorization: `Bearer ${token}` }, body: body && JSON.stringify(body),
+  });
+  assert.ok(res.ok, `${method} ${path}: ${res.status}`);
+  return res.status === 204 ? undefined : res.json();
+}
+
+before(async () => {
+  execFileSync("go", ["build", "-o", dir, "./cmd/mcphub", "./examples/demo-server"], { cwd: join(import.meta.dirname, "../.."), stdio: "inherit" });
+  const [hubAddr, demoAddr] = [`127.0.0.1:${await freePort()}`, `127.0.0.1:${await freePort()}`];
+  const start = (name, env) => children.push(spawn(join(dir, name), { env: { ...process.env, ...env }, stdio: "ignore" }));
+  start("demo-server", { DEMO_ADDR: demoAddr });
+  start("mcphub", { MCPHUB_ADDR: hubAddr, MCPHUB_ADMIN_TOKEN: token, MCPHUB_SECRET_KEY: "ab".repeat(32), MCPHUB_DB: join(dir, "hub.db") });
+  hub = `http://${hubAddr}`;
+  demo = `http://${demoAddr}/mcp`;
+  for (const url of [`${hub}/healthz`, demo]) {
+    for (let i = 0; !(await fetch(url).then(() => true, () => false)); i++) {
+      if (i === 100) throw new Error(`${url} did not start`);
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  }
+  browser = await chromium.launch();
+});
+
+after(async () => {
+  await browser?.close();
+  await Promise.all(children.map((c) => new Promise((r) => { c.once("exit", r); c.kill(); })));
+  rmSync(dir, { recursive: true });
+});
+
+beforeEach(async () => {
+  page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  problems = [];
+  page.on("pageerror", (e) => problems.push(e.message));
+  page.on("dialog", (d) => { problems.push(`dialog: ${d.message()}`); d.dismiss(); });
+  await page.goto(hub);
+});
+
+afterEach(async () => {
+  await page.close();
+  assert.deepEqual(problems, []);
+});
+
+async function signIn() {
+  await page.getByLabel("Admin token").fill(token);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await page.getByRole("heading", { name: "Servers" }).waitFor();
+}
+
+test("a wrong token is refused", async () => {
+  await page.getByLabel("Admin token").fill("wrong");
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await page.getByText("missing or invalid admin token").waitFor();
+  assert.ok(await page.getByLabel("Admin token").isVisible());
+});
+
+test("register a server, create an agent and grant it a tool", async () => {
+  await signIn();
+  await page.getByText("Register a server").click();
+  await page.getByLabel("Slug").fill("shop");
+  await page.getByLabel("URL").fill(demo);
+  await page.getByRole("button", { name: "Register" }).click();
+  await page.getByRole("cell", { name: "healthy", exact: true }).waitFor();
+
+  await page.getByRole("link", { name: "Agents" }).click();
+  await page.getByLabel("Name").fill("support");
+  await page.getByRole("button", { name: "Create agent" }).click();
+  const key = page.getByText(/^mcph_/);
+  await key.waitFor();
+  const apiKey = await key.textContent();
+
+  await page.getByText("Change access").click();
+  await page.getByLabel("Tools").fill("lookup_customer");
+  await page.getByRole("button", { name: "Save" }).click();
+  await page.getByText("shop: lookup_customer").waitFor();
+  assert.ok(await key.isVisible(), "granting access must not hide the key before it is copied");
+  assert.deepEqual((await api("GET", "agents/support")).grants, { shop: ["lookup_customer"] });
+
+  await page.getByRole("link", { name: "Tools" }).click();
+  await page.getByText("shop__refund_order").waitFor();
+  await page.getByRole("link", { name: "Agents" }).click();
+  await page.getByText("Change access").waitFor();
+  assert.ok(!(await page.content()).includes(apiKey), "the key must not be shown again");
+});
+
+test("markup from a server is shown as text", async () => {
+  const evil = `<img src=x onerror=alert(1)><script>alert(2)</script>`;
+  await api("POST", "servers", { slug: "evil", url: "http://127.0.0.1:1/", name: evil, description: evil, tags: [evil] });
+  await signIn();
+  await page.getByText(evil).first().waitFor();
+  assert.equal(await page.locator("main img, main script").count(), 0);
+  await api("DELETE", "servers/evil");
+});
+
+test("signing out forgets the token", async () => {
+  await signIn();
+  await page.getByRole("button", { name: "Sign out" }).click();
+  await page.getByLabel("Admin token").waitFor();
+  await page.reload();
+  assert.ok(await page.getByLabel("Admin token").isVisible());
+});

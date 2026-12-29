@@ -5,8 +5,15 @@
 [![CI](https://github.com/jana-han/MCPHub-MCP-Server-Registry/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jana-han/MCPHub-MCP-Server-Registry/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache_2.0-blue)](LICENSE)
 
-Register your MCP servers once. Give each AI agent one URL and one key. MCPHub shows the agent only
-the tools you granted it, adds the upstream credentials, and logs every call.
+MCP servers give AI agents their tools: search a database, send an email, refund an order. With a
+few agents and a few servers, every agent ends up holding every server's address and credentials,
+and nobody can say which agent may do what, or what it did.
+
+MCPHub sits between them. Register each server once, then give each agent one URL and one key. The
+agent sees only the tools you granted it. MCPHub adds the upstream credentials, enforces the limits
+and logs every call.
+
+![The MCPHub dashboard: three registered servers, one of them down, with totals for tools, agents, failed and blocked calls](docs/images/dashboard.png)
 
 ```text
  agents                         MCPHub                              MCP servers
@@ -18,7 +25,23 @@ the tools you granted it, adds the upstream credentials, and logs every call.
                    └──────────────────────────────────┘
 ```
 
-Status: early (0.1). It works and is tested end to end, but has not been run in production.
+**Status:** early (0.1). It works and is tested end to end, but has not been run in production.
+
+## What it does
+
+| | |
+| --- | --- |
+| **Discover** | Search every server and tool you have registered, by name, tag or description |
+| **Connect** | One MCP endpoint for all of them, for any MCP client in any language |
+| **Authenticate** | A key for each agent; upstream credentials kept in the hub, encrypted |
+| **Authorise** | Grant a whole server or single tools, for each agent |
+| **Protect** | Rate limits, and a review step for tools that appear or change |
+| **Observe** | A log of every call and refusal, health checks, availability and latency |
+
+For example, a support agent needs customer records and nothing else. Grant it
+`crm: lookup_customer`, and `refund_order` on the same server does not exist as far as it can tell.
+If it asks anyway, the call is refused and logged. The finance agent gets both, on the same server,
+with its own key and its own limit.
 
 ## Why not just a directory
 
@@ -36,7 +59,7 @@ A directory helps you find a server. MCPHub covers what happens after that:
 
 ## Try it
 
-You need Docker.
+You need Docker, and a clone of this repository for the demo server.
 
 ```bash
 export MCPHUB_ADMIN_TOKEN=$(openssl rand -hex 32) MCPHUB_SECRET_KEY=$(openssl rand -hex 32)
@@ -46,27 +69,31 @@ export MCPHUB_ADMIN_TOKEN=$(openssl rand -hex 32) MCPHUB_SECRET_KEY=$(openssl ra
 docker compose -f deployments/docker-compose.yml up --build -d
 ```
 
-Keep both values: without the secret key, stored credentials cannot be read. Open
-<http://localhost:8080>, sign in with the admin token, and register the bundled demo server:
-slug `shop`, URL `http://demo-server:9000/mcp`. Then create an agent and grant it
-`lookup_customer`.
+1. Open <http://localhost:8080> and sign in with the admin token (`echo $MCPHUB_ADMIN_TOKEN`).
+2. Register the demo server: slug `shop`, URL `http://demo-server:9000/mcp`.
+3. Under Agents, create an agent and copy its key.
+4. Under Change access, grant it `lookup_customer` on `shop`.
+5. [Connect a client](#connect-an-agent) with that key. It sees one tool, not two.
 
-Binaries are on the [releases page](https://github.com/jana-han/MCPHub-MCP-Server-Registry/releases),
-and the image is `ghcr.io/jana-han/mcphub`.
+Keep both values: without the secret key, stored credentials cannot be read.
 
-Or run it from source, with Go 1.26 or later, and the same two variables set:
+**Without the demo,** run the published image, with the same two variables set:
+
+```bash
+docker run -p 127.0.0.1:8080:8080 -v mcphub-data:/data \
+  -e MCPHUB_ADMIN_TOKEN -e MCPHUB_SECRET_KEY ghcr.io/jana-han/mcphub:latest
+```
+
+**Without Docker,** download a binary from the
+[releases page](https://github.com/jana-han/MCPHub-MCP-Server-Registry/releases), or use Go 1.26 or
+later:
 
 ```bash
 go run ./examples/demo-server &
 go run ./cmd/mcphub
 ```
 
-With those running, this script registers the demo server, grants one of its two tools, and shows
-the other being blocked:
-
-```bash
-cd sdk/typescript && npm ci && npx tsx ../../examples/support-agent.mts
-```
+To run it for real, see [docs/deployment.md](docs/deployment.md).
 
 ## Connect an agent
 
@@ -85,6 +112,12 @@ Any MCP client that supports streamable HTTP works. Point it at `/mcp` with the 
 ```
 
 Tools are named `<server>__<tool>`, for example `shop__lookup_customer`.
+
+Two runnable examples, for the demo server registered as `shop`:
+
+- [`examples/agent.py`](examples/agent.py): Python, with the official MCP SDK and nothing of ours.
+- [`examples/support-agent.mts`](examples/support-agent.mts): TypeScript. Creates an agent, grants
+  it one tool, and shows the other being blocked.
 
 ## TypeScript SDK
 
@@ -117,7 +150,8 @@ The REST API behind it is in [docs/api.md](docs/api.md).
 | `MCPHUB_HEALTH_INTERVAL` | `1m` | How often servers are checked and tools re-listed |
 | `MCPHUB_LOG_RETENTION` | `720h` | How long call log entries are kept |
 
-MCPHub speaks plain HTTP. Put a TLS reverse proxy in front before exposing it.
+MCPHub speaks plain HTTP. Put a TLS reverse proxy in front before exposing it:
+[docs/deployment.md](docs/deployment.md).
 
 ## Limits
 
@@ -155,6 +189,10 @@ go test -race ./...
 
 ```bash
 cd sdk/typescript && npm ci && npm run typecheck && npm test
+```
+
+```bash
+cd dashboard/test && npm ci && npx playwright install chromium && npm test
 ```
 
 Licensed under [Apache 2.0](LICENSE).
