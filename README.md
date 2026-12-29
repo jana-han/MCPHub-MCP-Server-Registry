@@ -2,6 +2,9 @@
 
 **Open-source infrastructure for discovering, securing and operating MCP servers.**
 
+[![CI](https://github.com/jana-han/MCPHub-MCP-Server-Registry/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jana-han/MCPHub-MCP-Server-Registry/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-Apache_2.0-blue)](LICENSE)
+
 Register your MCP servers once. Give each AI agent one URL and one key. MCPHub shows the agent only
 the tools you granted it, adds the upstream credentials, and logs every call.
 
@@ -138,7 +141,10 @@ MCPHub speaks plain HTTP. Put a TLS reverse proxy in front before exposing it.
 [docs/architecture.md](docs/architecture.md) explains the design, including where Python and Rust
 would come in.
 
-## Development
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Report vulnerabilities privately, as described in
+[SECURITY.md](SECURITY.md). To run the tests:
 
 ```bash
 go test -race ./...
