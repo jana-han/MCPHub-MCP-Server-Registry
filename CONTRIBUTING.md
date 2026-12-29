@@ -19,6 +19,15 @@ npm run typecheck
 npm test
 ```
 
+The dashboard tests drive a real browser:
+
+```bash
+cd dashboard/test
+npm ci
+npx playwright install chromium
+npm test
+```
+
 [docs/architecture.md](docs/architecture.md) explains how the parts fit together.
 
 - Access checks must fail closed. Add a test that shows the call did **not** reach the server.

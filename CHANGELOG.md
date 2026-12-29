@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Deployment guide, a Python client example and a fuller README.
+
 ## 0.1.0
 
 First release:

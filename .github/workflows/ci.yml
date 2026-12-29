@@ -26,6 +26,18 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       - run: npm test
+  dashboard:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: dashboard/test } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm, cache-dependency-path: dashboard/test/package-lock.json }
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npm test
   docker:
     runs-on: ubuntu-latest
     steps:
