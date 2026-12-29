@@ -17,9 +17,18 @@ import (
 	"github.com/jana-han/MCPHub-MCP-Server-Registry/internal/gateway"
 	"github.com/jana-han/MCPHub-MCP-Server-Registry/internal/store"
 	"github.com/jana-han/MCPHub-MCP-Server-Registry/internal/upstream"
+	"github.com/jana-han/MCPHub-MCP-Server-Registry/internal/version"
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--version" {
+		fmt.Println("mcphub", version.String())
+		return
+	}
+	if len(os.Args) > 1 {
+		fmt.Fprintln(os.Stderr, "usage: mcphub [--version]; it is configured with MCPHUB_* environment variables")
+		os.Exit(2)
+	}
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "mcphub:", err)
 		os.Exit(1)
@@ -62,7 +71,7 @@ func run() error {
 	srv := &http.Server{Addr: env("MCPHUB_ADDR", "127.0.0.1:8080"), Handler: handler(st, pool, adminToken, callTimeout), ReadHeaderTimeout: 10 * time.Second}
 	failed := make(chan error, 1)
 	go func() { failed <- srv.ListenAndServe() }()
-	slog.Info("listening", "addr", srv.Addr)
+	slog.Info("listening", "addr", srv.Addr, "version", version.String())
 	select {
 	case err := <-failed:
 		return err

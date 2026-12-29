@@ -17,6 +17,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/jana-han/MCPHub-MCP-Server-Registry/internal/store"
+	"github.com/jana-han/MCPHub-MCP-Server-Registry/internal/version"
 )
 
 const (
@@ -55,7 +56,7 @@ func NewPool(st *store.Store) *Pool {
 	base.MaxIdleConnsPerHost = 32
 	return &Pool{
 		store: st,
-		client: mcp.NewClient(&mcp.Implementation{Name: "mcphub", Version: "0.1.0"}, &mcp.ClientOptions{
+		client: mcp.NewClient(&mcp.Implementation{Name: "mcphub", Version: version.String()}, &mcp.ClientOptions{
 			// The hub has no user to ask and no model to sample from.
 			Capabilities:   &mcp.ClientCapabilities{},
 			MultiRoundTrip: &mcp.MultiRoundTripOptions{Disabled: true},

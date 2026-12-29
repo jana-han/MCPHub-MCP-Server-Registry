@@ -2,6 +2,9 @@
 
 **Open-source infrastructure for discovering, securing and operating MCP servers.**
 
+[![CI](https://github.com/jana-han/MCPHub-MCP-Server-Registry/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jana-han/MCPHub-MCP-Server-Registry/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-Apache_2.0-blue)](LICENSE)
+
 Register your MCP servers once. Give each AI agent one URL and one key. MCPHub shows the agent only
 the tools you granted it, adds the upstream credentials, and logs every call.
 
@@ -47,6 +50,9 @@ Keep both values: without the secret key, stored credentials cannot be read. Ope
 <http://localhost:8080>, sign in with the admin token, and register the bundled demo server:
 slug `shop`, URL `http://demo-server:9000/mcp`. Then create an agent and grant it
 `lookup_customer`.
+
+Binaries are on the [releases page](https://github.com/jana-han/MCPHub-MCP-Server-Registry/releases),
+and the image is `ghcr.io/jana-han/mcphub`.
 
 Or run it from source, with Go 1.26 or later, and the same two variables set:
 
@@ -138,7 +144,10 @@ MCPHub speaks plain HTTP. Put a TLS reverse proxy in front before exposing it.
 [docs/architecture.md](docs/architecture.md) explains the design, including where Python and Rust
 would come in.
 
-## Development
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Report vulnerabilities privately, as described in
+[SECURITY.md](SECURITY.md). To run the tests:
 
 ```bash
 go test -race ./...

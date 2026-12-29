@@ -1,0 +1,29 @@
+name: Bug report
+description: Something does not work as documented
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Remove API keys, tokens and private URLs before you post. Report security problems privately, as SECURITY.md describes.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations: { required: true }
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The demo server in examples/demo-server is a good base.
+    validations: { required: true }
+  - type: input
+    id: version
+    attributes:
+      label: Commit or version, and how you run it
+      placeholder: 97c90df, Docker Compose
+    validations: { required: true }
+  - type: textarea
+    id: logs
+    attributes:
+      label: Hub log output
+      render: text
