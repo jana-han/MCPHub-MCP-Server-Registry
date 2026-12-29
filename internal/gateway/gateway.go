@@ -20,6 +20,7 @@ import (
 
 	"github.com/jana-han/MCPHub-MCP-Server-Registry/internal/store"
 	"github.com/jana-han/MCPHub-MCP-Server-Registry/internal/upstream"
+	"github.com/jana-han/MCPHub-MCP-Server-Registry/internal/version"
 )
 
 type Gateway struct {
@@ -80,7 +81,7 @@ func (g *Gateway) serverFor(r *http.Request) *mcp.Server {
 		slog.Error("list permitted tools", "agent", agent.Name, "err", err)
 		return nil
 	}
-	s := mcp.NewServer(&mcp.Implementation{Name: "mcphub", Version: "0.1.0"}, &mcp.ServerOptions{
+	s := mcp.NewServer(&mcp.Implementation{Name: "mcphub", Version: version.String()}, &mcp.ServerOptions{
 		Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
 		SchemaCache:  g.schemas,
 		// Tool lists differ per agent and must not be cached for another.

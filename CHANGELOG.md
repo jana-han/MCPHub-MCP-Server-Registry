@@ -9,3 +9,4 @@ First version:
 - New and changed tool definitions are blocked until approved.
 - Upstream credentials encrypted at rest.
 - Call log, dashboard, admin API and TypeScript SDK.
+- Binaries for Linux, macOS and Windows, and a Docker image for amd64 and arm64.
