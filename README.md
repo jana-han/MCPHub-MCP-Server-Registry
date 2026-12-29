@@ -196,3 +196,5 @@ cd dashboard/test && npm ci && npx playwright install chromium && npm test
 ```
 
 Licensed under [Apache 2.0](LICENSE).
+
+Maintained by [Janahan Thavendran](https://janahan.io).
