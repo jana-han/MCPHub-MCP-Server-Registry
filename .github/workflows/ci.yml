@@ -38,6 +38,29 @@ jobs:
       - run: npm ci
       - run: npx playwright install --with-deps chromium
       - run: npm test
+  examples:
+    runs-on: ubuntu-latest
+    env:
+      MCPHUB_ADMIN_TOKEN: ci-only-admin-token
+      MCPHUB_SECRET_KEY: "0000000000000000000000000000000000000000000000000000000000000000"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13" }
+      - run: pip install "llm-toolcall[mcp]==0.5.0"
+      - run: go build -o bin/ ./cmd/mcphub ./examples/demo-server
+      - name: Run the guarded refunds example
+        run: |
+          bin/mcphub & bin/demo-server &
+          curl -s --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:8080/healthz
+          curl -s --retry 20 --retry-connrefused --retry-delay 1 -o /dev/null http://127.0.0.1:9000/mcp
+          python examples/guarded_refunds.py | tee output.txt
+          grep -q "refund £2000: *denied" output.txt
+          grep -q "refund £20: *approval_required" output.txt
+          grep -q "not paid twice" output.txt
+          grep -qx "reached the shop:  lookup_customer, refund_order" output.txt
   docker:
     runs-on: ubuntu-latest
     steps:
