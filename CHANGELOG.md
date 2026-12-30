@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Deployment guide, a Python client example and a fuller README.
+- Example and guide for guarding individual actions with LLM ToolCall.
 
 ## 0.1.0
 

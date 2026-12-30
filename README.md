@@ -113,9 +113,12 @@ Any MCP client that supports streamable HTTP works. Point it at `/mcp` with the 
 
 Tools are named `<server>__<tool>`, for example `shop__lookup_customer`.
 
-Two runnable examples, for the demo server registered as `shop`:
+Three runnable examples, for the demo server registered as `shop`:
 
 - [`examples/agent.py`](examples/agent.py): Python, with the official MCP SDK and nothing of ours.
+- [`examples/guarded_refunds.py`](examples/guarded_refunds.py): adds spending limits, human approval
+  and no duplicate refunds, with LLM ToolCall. See
+  [docs/guarding-actions.md](docs/guarding-actions.md).
 - [`examples/support-agent.mts`](examples/support-agent.mts): TypeScript. Creates an agent, grants
   it one tool, and shows the other being blocked.
 
@@ -161,7 +164,8 @@ MCPHub speaks plain HTTP. Put a TLS reverse proxy in front before exposing it:
 - **Static header credentials only,** one per server and shared by all agents. No OAuth.
 - **One admin token,** with no admin roles and no log of admin changes.
 - **One instance.** Rate limits are in memory and state is in SQLite.
-- **It does not judge content.** A tool you approved can still return a prompt injection.
+- **It does not judge content.** A tool you approved can still return a prompt injection, and an agent can
+  misuse a tool it was granted: see [docs/guarding-actions.md](docs/guarding-actions.md).
 - **The first tool list is trusted.** Review it when you register a server.
 
 ## Roadmap
@@ -172,6 +176,7 @@ MCPHub speaks plain HTTP. Put a TLS reverse proxy in front before exposing it:
 | Per-agent permissions, call log, health checks, rate limits | done |
 | Import from the public MCP Registry | next |
 | OAuth to upstream servers | next |
+| Human approval in the hub for risky tools | next |
 | Sandboxed stdio servers | later |
 | Admin users, roles, SSO and an admin audit log; Postgres | later |
 
