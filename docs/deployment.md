@@ -48,7 +48,7 @@ credentials are lost.
 ## Upgrade
 
 Read the [changelog](../CHANGELOG.md), back up, and start the new version on the same database. Pin
-a version such as `ghcr.io/jana-han/mcphub:0.1.0` rather than `latest`.
+a version such as `ghcr.io/jana-han/mcphub:0.2.0` rather than `latest`.
 
 ## If something leaks
 
