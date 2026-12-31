@@ -38,6 +38,11 @@ function notify(err) {
   noticeTimer = setTimeout(() => ($("notice").hidden = true), 8000);
 }
 
+// visible spells out characters that could disguise what an approver is reading,
+// such as the ones that reverse text or take up no space.
+const visible = (text) => text.replace(/[^\P{C}\n]|[\u2028\u2029\u115f\u1160\u3164\uffa0]/gu,
+  (c) => `\\u{${c.codePointAt(0).toString(16)}}`);
+
 const enc = encodeURIComponent;
 const when = (iso) => (iso ? new Date(iso).toLocaleString() : "never");
 
@@ -108,6 +113,7 @@ const pages = {
         stat("servers healthy", `${stats.healthyServers} / ${stats.servers}`),
         stat("tools", stats.tools),
         stat("tools to review", stats.toolsNeedReview),
+        stat("calls to approve", stats.callsToApprove),
         stat("agents", stats.agents),
         stat("calls, 24 h", stats.calls24h),
         stat("failed, 24 h", stats.failed24h),
@@ -152,10 +158,14 @@ const pages = {
       el("h2", {}, "Tools"),
       searchForm("tools", "name or description"),
       table(["Tool", "State", "Definition", ""], tools.map((t) => [
-        el("td", {}, el("strong", {}, `${t.server}__${t.name}`), note(t.description)),
+        el("td", {}, el("strong", {}, `${t.server}__${t.name}`), note(t.description), note(t.requiresApproval && "A person approves each call.")),
         el("span", { className: t.state === "approved" ? "good" : "warn" }, t.state),
         el("details", { open: t.state !== "approved" }, el("summary", {}, "JSON"), el("pre", {}, JSON.stringify(t.definition, null, 2))),
-        t.state === "approved" ? "" : button("Approve", () => api("POST", `servers/${enc(t.server)}/tools/${enc(t.name)}/approve`, { hash: t.hash })),
+        el("div", { className: "actions" },
+          t.state === "approved" ? null : button("Approve", () => api("POST", `servers/${enc(t.server)}/tools/${enc(t.name)}/approve`, { hash: t.hash })),
+          button(t.requiresApproval ? "Stop asking" : "Ask before each call",
+            () => api("PATCH", `servers/${enc(t.server)}/tools/${enc(t.name)}`, { requiresApproval: !t.requiresApproval }),
+            t.requiresApproval ? `Let agents call ${t.server}__${t.name} without asking a person?` : undefined)),
       ]), query.tools ? "Nothing matches." : "No tools yet. Register a server first."),
     ];
   },
@@ -192,10 +202,29 @@ const pages = {
     ];
   },
 
+  async approvals() {
+    const approvals = await api("GET", "approvals");
+    const decide = (p, verb) => () => api("POST", `approvals/${p.id}/${verb}`);
+    return [
+      el("h2", {}, "Approvals"),
+      el("p", {}, "Calls to tools marked “Ask before each call”. An approval covers one call with exactly these arguments. ",
+        button("Refresh", () => {})),
+      table(["Request", "Agent", "Tool", "Arguments", "Status", ""], approvals.map((p) => [
+        el("td", { className: "num" }, `#${p.id}`, note(when(p.createdAt))),
+        p.agent, `${p.server}__${p.tool}`,
+        p.arguments ? el("pre", {}, visible(p.arguments)) : el("span", { className: "bad" }, "Cannot be decrypted: reject this"),
+        el("td", {}, el("span", { className: { pending: "warn", rejected: "bad" }[p.status] ?? "good" }, p.status), note(`until ${when(p.expiresAt)}`)),
+        el("div", { className: "actions" },
+          p.status === "pending" && p.arguments ? button("Approve", decide(p, "approve")) : null,
+          p.status === "pending" || p.status === "approved" ? button("Reject", decide(p, "reject")) : null),
+      ]), "Nothing is waiting. Mark a tool under Tools to be asked before each call."),
+    ];
+  },
+
   async calls() {
     const status = query.calls ?? "";
     const calls = await api("GET", `calls?status=${enc(status)}`);
-    const select = el("select", { name: "status" }, ["", "ok", "tool_error", "upstream_error", "denied", "rate_limited"]
+    const select = el("select", { name: "status" }, ["", "ok", "tool_error", "upstream_error", "denied", "rate_limited", "approval_required", "rejected"]
       .map((s) => el("option", { value: s, selected: s === status }, s || "any")));
     return [
       el("h2", {}, "Calls"),

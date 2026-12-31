@@ -13,6 +13,8 @@ const (
 	CallUpstreamError = "upstream_error" // the server could not be reached or broke
 	CallDenied        = "denied"
 	CallRateLimited   = "rate_limited"
+	CallNeedsApproval = "approval_required" // waiting for a person
+	CallRejected      = "rejected"          // a person said no
 )
 
 // Call is one log entry. Arguments and results are deliberately not recorded:
@@ -68,18 +70,20 @@ type Stats struct {
 	Agents          int `json:"agents"`
 	Calls24h        int `json:"calls24h"`
 	Failed24h       int `json:"failed24h"`  // tool_error and upstream_error
-	Blocked24h      int `json:"blocked24h"` // denied and rate_limited
+	Blocked24h      int `json:"blocked24h"` // denied, rate_limited and rejected
+	// CallsToApprove counts calls waiting for a person now.
+	CallsToApprove  int `json:"callsToApprove"`
 	P95LatencyMS24h int `json:"p95LatencyMs24h"`
 }
 
 func (s *Store) Stats(ctx context.Context) (Stats, error) {
 	var st Stats
 	since := time.Now().Add(-24 * time.Hour).UnixMilli()
-	// Blocked calls never reach a server, so they are left out of the latency.
+	// These calls never reach a server, so they are left out of the latency.
 	err := s.db.QueryRowContext(ctx, `
 		WITH recent AS (SELECT status, latency_ms FROM calls WHERE at >= ?1),
 		     ran AS (SELECT latency_ms, percent_rank() OVER (ORDER BY latency_ms) AS r
-		             FROM recent WHERE status NOT IN ('denied','rate_limited'))
+		             FROM recent WHERE status NOT IN ('denied','rate_limited','rejected','approval_required'))
 		SELECT (SELECT count(*) FROM servers),
 		       (SELECT count(*) FROM servers WHERE enabled AND health='healthy'),
 		       (SELECT count(*) FROM tools),
@@ -87,9 +91,10 @@ func (s *Store) Stats(ctx context.Context) (Stats, error) {
 		       (SELECT count(*) FROM agents),
 		       (SELECT count(*) FROM recent),
 		       (SELECT count(*) FROM recent WHERE status IN ('tool_error','upstream_error')),
-		       (SELECT count(*) FROM recent WHERE status IN ('denied','rate_limited')),
-		       coalesce((SELECT max(latency_ms) FROM ran WHERE r <= 0.95), 0)`, since).
+		       (SELECT count(*) FROM recent WHERE status IN ('denied','rate_limited','rejected')),
+		       (SELECT count(*) FROM approvals WHERE status='pending' AND expires_at > ?2),
+		       coalesce((SELECT max(latency_ms) FROM ran WHERE r <= 0.95), 0)`, since, nowMS()).
 		Scan(&st.Servers, &st.HealthyServers, &st.Tools, &st.ToolsNeedReview, &st.Agents,
-			&st.Calls24h, &st.Failed24h, &st.Blocked24h, &st.P95LatencyMS24h)
+			&st.Calls24h, &st.Failed24h, &st.Blocked24h, &st.CallsToApprove, &st.P95LatencyMS24h)
 	return st, err
 }

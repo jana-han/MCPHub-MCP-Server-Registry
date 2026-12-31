@@ -20,9 +20,11 @@ out later means moving the store to Postgres and the rate limits to shared stora
    is read on every request, which is why a revocation needs no propagation.
 3. The rate limit applies, including to calls that will be denied.
 4. A tool outside the list gets "unknown tool", whether or not it exists.
-5. The call goes out on a session belonging to this agent and this server alone, because a server
+5. If the tool needs a person's approval, the call stops here until it has one: see
+   [below](#call-approval).
+6. The call goes out on a session belonging to this agent and this server alone, because a server
    may keep state in it. The credential is added at the HTTP layer.
-6. The outcome is logged. Arguments and results are not, as they often hold personal data.
+7. The outcome is logged. Arguments and results are not, as they often hold personal data.
 
 A failed call is never repeated once it may have reached the tool. The one automatic retry is for a
 session the server no longer knows, which the protocol has it reject before running anything.
@@ -36,6 +38,28 @@ never a live one, so a change made between syncs does not reach them.
 
 This covers what a server *says* about a tool. A server can still change what the tool *does*
 without changing its definition, and MCPHub cannot see that.
+
+## Call approval
+
+An admin can mark a tool so that every call to it needs a person. Such a call is answered at once
+with "waiting for approval" and does not run. The agent repeats it after the decision. Holding the
+request open instead would outlast most clients' timeouts, and be lost in a restart.
+
+- **What was approved is what runs.** A request belongs to one agent, one tool definition and one
+  set of arguments. Arguments are put in a canonical form first, with sorted keys and duplicates
+  removed. The approver is shown that form and the server is sent it, so the two cannot read it
+  differently.
+- **Once.** An approval is used up in the same transaction that finds it. It is given back only if
+  the server could not be reached, so the tool cannot have run.
+- **It expires.** `MCPHUB_APPROVAL_TTL` limits the wait, and then again how long the approval lasts.
+- **A rejection sticks** for the same period, so an agent cannot ask again until someone gives in.
+- **The queue is bounded:** 20 waiting calls for each agent, and 16 KB of arguments for each call.
+
+This is the one place where arguments are stored. They are encrypted like credentials, and deleted
+soon after the request expires. Grants, tool review and rate limits still apply to an approved call.
+
+The mark is kept by tool name, so a server cannot clear it by withdrawing the tool and listing it
+again. A server that offers the same action under a *new* name can only do so after tool review.
 
 ## Languages
 

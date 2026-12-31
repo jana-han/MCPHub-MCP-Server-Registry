@@ -35,7 +35,7 @@ and logs every call.
 | **Connect** | One MCP endpoint for all of them, for any MCP client in any language |
 | **Authenticate** | A key for each agent; upstream credentials kept in the hub, encrypted |
 | **Authorise** | Grant a whole server or single tools, for each agent |
-| **Protect** | Rate limits, and a review step for tools that appear or change |
+| **Protect** | Rate limits, a review step for tools that appear or change, and human approval of calls to risky tools |
 | **Observe** | A log of every call and refusal, health checks, availability and latency |
 
 For example, a support agent needs customer records and nothing else. Grant it
@@ -55,6 +55,8 @@ A directory helps you find a server. MCPHub covers what happens after that:
   API, and not sent on to a redirect target.
 - **No blind retries.** A call that may have run is not repeated, and the agent is told whether it
   may have run. A second refund is worse than an error.
+- **A person can hold the last key.** Mark a tool "Ask before each call" and nothing runs until an
+  admin approves that call, with those exact arguments, once. The agent's code cannot skip it.
 - **Revocation takes effect on the next request,** even in an open session.
 
 ## Try it
@@ -150,6 +152,7 @@ The REST API behind it is in [docs/api.md](docs/api.md).
 | `MCPHUB_ADDR` | `127.0.0.1:8080` | Listen address |
 | `MCPHUB_DB` | `mcphub.db` | SQLite file |
 | `MCPHUB_CALL_TIMEOUT` | `1m` | Longest a tool call may take |
+| `MCPHUB_APPROVAL_TTL` | `1h` | How long a call waits for approval, and how long an approval then lasts |
 | `MCPHUB_HEALTH_INTERVAL` | `1m` | How often servers are checked and tools re-listed |
 | `MCPHUB_LOG_RETENTION` | `720h` | How long call log entries are kept |
 
@@ -162,7 +165,9 @@ MCPHub speaks plain HTTP. Put a TLS reverse proxy in front before exposing it:
   the sandboxing below first.
 - **Tools only.** Resources, prompts, sampling and elicitation are not passed through.
 - **Static header credentials only,** one per server and shared by all agents. No OAuth.
-- **One admin token,** with no admin roles and no log of admin changes.
+- **One admin token,** with no admin roles and no log of admin changes. The hub does not record which
+  person approved a call.
+- **No notifications.** An approver has to look at the dashboard, or poll the API.
 - **One instance.** Rate limits are in memory and state is in SQLite.
 - **It does not judge content.** A tool you approved can still return a prompt injection, and an agent can
   misuse a tool it was granted: see [docs/guarding-actions.md](docs/guarding-actions.md).
@@ -174,9 +179,10 @@ MCPHub speaks plain HTTP. Put a TLS reverse proxy in front before exposing it:
 | --- | --- |
 | Register, search and connect to servers; list tools; API keys | done |
 | Per-agent permissions, call log, health checks, rate limits | done |
+| Human approval for risky tools | done |
 | Import from the public MCP Registry | next |
 | OAuth to upstream servers | next |
-| Human approval in the hub for risky tools | next |
+| Notify approvers by webhook | next |
 | Sandboxed stdio servers | later |
 | Admin users, roles, SSO and an admin audit log; Postgres | later |
 

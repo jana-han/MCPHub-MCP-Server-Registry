@@ -29,6 +29,8 @@ requests to last at least as long as `MCPHUB_CALL_TIMEOUT`.
 
 - `GET /healthz` answers `ok` while the process is up. It does not depend on upstream servers.
 - `GET /api/stats` has the totals to alert on, such as `toolsNeedReview` and `failed24h`.
+- `callsToApprove` in the same reply is how many calls are waiting for a person. The hub sends no
+  notifications, so poll this if approvals are urgent.
 - Problems with upstream servers are written to standard error.
 
 ## Back up

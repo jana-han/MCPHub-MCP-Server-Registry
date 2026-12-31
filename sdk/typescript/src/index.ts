@@ -43,6 +43,8 @@ export interface Tool {
   definition: { name: string; inputSchema: unknown; [key: string]: unknown };
   hash: string;
   state: "approved" | "new" | "changed";
+  /** A person must approve every call. */
+  requiresApproval: boolean;
 }
 
 export interface Agent {
@@ -53,7 +55,21 @@ export interface Agent {
   grants: Record<string, string[]>;
 }
 
-export type CallStatus = "ok" | "tool_error" | "upstream_error" | "denied" | "rate_limited";
+export type CallStatus = "ok" | "tool_error" | "upstream_error" | "denied" | "rate_limited" | "approval_required" | "rejected";
+
+/** One call to a tool that requires approval. */
+export interface Approval {
+  id: number;
+  agent: string;
+  server: string;
+  tool: string;
+  /** The exact JSON text that will be sent. Parsing it can round large numbers. */
+  arguments: string;
+  /** "approved" lets the agent make the call once; it is then "used". */
+  status: "pending" | "approved" | "rejected" | "used";
+  createdAt: string;
+  expiresAt: string;
+}
 
 export interface Call {
   id: number;
@@ -75,6 +91,7 @@ export interface Stats {
   calls24h: number;
   failed24h: number;
   blocked24h: number;
+  callsToApprove: number;
   p95LatencyMs24h: number;
 }
 
@@ -129,6 +146,23 @@ export class McpHubAdmin {
   /** Approve the definition you hold. Fails with 409 if it has changed since. */
   approveTool(tool: Pick<Tool, "server" | "name" | "hash">): Promise<void> {
     return this.#request("POST", path`servers/${tool.server}/tools/${tool.name}/approve`, { hash: tool.hash });
+  }
+
+  /** Make every call to a tool wait for a person, or stop doing so. */
+  setRequiresApproval(server: string, tool: string, requiresApproval: boolean): Promise<void> {
+    return this.#request("PATCH", path`servers/${server}/tools/${tool}`, { requiresApproval });
+  }
+  /** Calls waiting for a decision, then recent decisions. */
+  approvals(): Promise<Approval[]> {
+    return this.#request("GET", "approvals");
+  }
+  /** Let the agent make this call once. */
+  approveCall(id: number): Promise<void> {
+    return this.#request("POST", path`approvals/${String(id)}/approve`);
+  }
+  /** Refuse a call, or take back an approval that has not been used. */
+  rejectCall(id: number): Promise<void> {
+    return this.#request("POST", path`approvals/${String(id)}/reject`);
   }
 
   agents(): Promise<Agent[]> {

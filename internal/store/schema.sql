@@ -57,3 +57,25 @@ CREATE TABLE IF NOT EXISTS calls (
   error      TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS calls_at ON calls(at);
+
+-- Tools whose every call waits for a person. Kept apart from tools so that a
+-- server cannot clear the mark by withdrawing a tool and listing it again.
+CREATE TABLE IF NOT EXISTS guarded_tools (
+  server_id INTEGER NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+  tool      TEXT NOT NULL,
+  PRIMARY KEY (server_id, tool)
+);
+
+-- One call waiting for, or holding, a decision. Rows are deleted once expired.
+CREATE TABLE IF NOT EXISTS approvals (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  agent_id   INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  server_id  INTEGER NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+  tool       TEXT NOT NULL,
+  tool_hash  TEXT NOT NULL,                  -- the definition the call was made against
+  arguments  BLOB NOT NULL,                  -- AES-256-GCM sealed JSON
+  status     TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS approvals_agent ON approvals(agent_id, status);

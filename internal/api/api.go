@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/net/http/httpguts"
 
@@ -29,13 +30,14 @@ const (
 )
 
 type api struct {
-	store *store.Store
-	pool  *upstream.Pool
+	store       *store.Store
+	pool        *upstream.Pool
+	approvalTTL time.Duration
 }
 
 // Handler serves /api/. Every route needs the admin token.
-func Handler(st *store.Store, pool *upstream.Pool, adminToken string) http.Handler {
-	a := &api{st, pool}
+func Handler(st *store.Store, pool *upstream.Pool, adminToken string, approvalTTL time.Duration) http.Handler {
+	a := &api{st, pool, approvalTTL}
 	mux := http.NewServeMux()
 	handle := func(pattern string, fn func(*http.Request) (any, error)) {
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
@@ -54,6 +56,7 @@ func Handler(st *store.Store, pool *upstream.Pool, adminToken string) http.Handl
 	handle("DELETE /api/servers/{server}", a.deleteServer)
 	handle("POST /api/servers/{server}/sync", a.syncServer)
 	handle("POST /api/servers/{server}/tools/{tool}/approve", a.approveTool)
+	handle("PATCH /api/servers/{server}/tools/{tool}", a.updateTool)
 	handle("GET /api/tools", func(r *http.Request) (any, error) {
 		return a.store.Tools(r.Context(), r.FormValue("server"), r.FormValue("q"))
 	})
@@ -63,6 +66,9 @@ func Handler(st *store.Store, pool *upstream.Pool, adminToken string) http.Handl
 	handle("DELETE /api/agents/{agent}", a.deleteAgent)
 	handle("POST /api/agents/{agent}/rotate-key", a.rotateKey)
 	handle("PUT /api/agents/{agent}/grants/{server}", a.setGrants)
+	handle("GET /api/approvals", func(r *http.Request) (any, error) { return a.store.Approvals(r.Context()) })
+	handle("POST /api/approvals/{id}/approve", func(r *http.Request) (any, error) { return nil, a.decide(r, true) })
+	handle("POST /api/approvals/{id}/reject", func(r *http.Request) (any, error) { return nil, a.decide(r, false) })
 	handle("GET /api/calls", a.calls)
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		respond(w, r, nil, &apiError{http.StatusNotFound, "no such endpoint"})
@@ -101,7 +107,7 @@ func respond(w http.ResponseWriter, r *http.Request, v any, err error) {
 			status = ae.status
 		case errors.Is(err, store.ErrNotFound):
 			status = http.StatusNotFound
-		case errors.Is(err, store.ErrConflict), errors.Is(err, store.ErrStale):
+		case errors.Is(err, store.ErrConflict), errors.Is(err, store.ErrStale), errors.Is(err, store.ErrDecided):
 			status = http.StatusConflict
 		default:
 			slog.Error("api", "method", r.Method, "path", r.URL.Path, "err", err)
@@ -311,6 +317,31 @@ func (a *api) approveTool(r *http.Request) (any, error) {
 		return nil, err
 	}
 	return nil, a.store.ApproveTool(r.Context(), srv.ID, r.PathValue("tool"), in.Hash)
+}
+
+func (a *api) updateTool(r *http.Request) (any, error) {
+	var in struct {
+		RequiresApproval *bool `json:"requiresApproval"`
+	}
+	if err := decode(r, &in); err != nil {
+		return nil, err
+	}
+	if in.RequiresApproval == nil {
+		return nil, badRequest("requiresApproval is required")
+	}
+	srv, err := a.server(r)
+	if err != nil {
+		return nil, err
+	}
+	return nil, a.store.SetGuarded(r.Context(), srv.ID, r.PathValue("tool"), *in.RequiresApproval)
+}
+
+func (a *api) decide(r *http.Request, approve bool) error {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		return badRequest("the approval id must be a number")
+	}
+	return a.store.Decide(r.Context(), id, approve, a.approvalTTL)
 }
 
 var agentName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)

@@ -65,6 +65,17 @@ afterEach(async () => {
   assert.deepEqual(problems, []);
 });
 
+// Makes one MCP call as an agent, without a client library.
+async function callTool(key, name, args) {
+  const res = await fetch(`${hub}/mcp`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream", "MCP-Protocol-Version": "2025-06-18" },
+    body: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"${name}","arguments":${args}}}`,
+  });
+  return res.text();
+}
+
 async function signIn() {
   await page.getByLabel("Admin token").fill(token);
   await page.getByRole("button", { name: "Sign in" }).click();
@@ -114,6 +125,35 @@ test("markup from a server is shown as text", async () => {
   await page.getByText(evil).first().waitFor();
   assert.equal(await page.locator("main img, main script").count(), 0);
   await api("DELETE", "servers/evil");
+});
+
+test("approve one call and reject another", async () => {
+  await api("POST", "servers", { slug: "till", url: demo });
+  const { apiKey } = await api("POST", "agents", { name: "clerk" });
+  await api("PUT", "agents/clerk/grants/till", { tools: ["refund_order"] });
+  await signIn();
+  await page.getByRole("link", { name: "Tools" }).click();
+  await page.getByRole("row", { name: /till__refund_order/ }).getByRole("button", { name: "Ask before each call" }).click();
+  await page.getByText("A person approves each call.").waitFor();
+
+  // The order number hides a character that reverses the text after it.
+  const args = '{"orderId":"A-1\\u202e00","amount":9007199254740993}';
+  assert.match(await callTool(apiKey, "till__refund_order", args), /waiting for it/);
+  assert.match(await callTool(apiKey, "till__refund_order", '{"orderId":"B","amount":1}'), /waiting for it/);
+  await page.getByRole("link", { name: "Approvals" }).click();
+  const row = page.getByRole("row", { name: /A-1/ });
+  const shown = await row.locator("pre").textContent();
+  assert.ok(shown.includes("9007199254740993"), `the amount was rounded: ${shown}`);
+  assert.ok(shown.includes("\\u{202e}"), `a hidden character was not shown: ${shown}`);
+  await row.getByRole("button", { name: "Approve" }).click();
+  await row.getByText("approved", { exact: true }).waitFor();
+  await page.getByRole("row", { name: /"B"/ }).getByRole("button", { name: "Reject" }).click();
+  await page.getByText("rejected", { exact: true }).waitFor();
+
+  assert.match(await callTool(apiKey, "till__refund_order", args), /Refunded/);
+  assert.match(await callTool(apiKey, "till__refund_order", '{"orderId":"B","amount":1}'), /rejected/);
+  await page.getByRole("button", { name: "Refresh" }).click();
+  await row.getByText("used", { exact: true }).waitFor();
 });
 
 test("signing out forgets the token", async () => {
