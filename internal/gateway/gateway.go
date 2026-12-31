@@ -3,6 +3,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -27,6 +28,7 @@ type Gateway struct {
 	store       *store.Store
 	pool        *upstream.Pool
 	callTimeout time.Duration
+	approvalTTL time.Duration
 	schemas     *mcp.SchemaCache
 
 	mu       sync.Mutex
@@ -38,8 +40,8 @@ type agentKey struct{}
 // Handler serves MCP over streamable HTTP. It is stateless: the agent's key and
 // grants are read again on every request, so a revocation applies to the next
 // one and any replica could answer it.
-func Handler(st *store.Store, pool *upstream.Pool, callTimeout time.Duration) http.Handler {
-	g := &Gateway{store: st, pool: pool, callTimeout: callTimeout, schemas: mcp.NewSchemaCache(),
+func Handler(st *store.Store, pool *upstream.Pool, callTimeout, approvalTTL time.Duration) http.Handler {
+	g := &Gateway{store: st, pool: pool, callTimeout: callTimeout, approvalTTL: approvalTTL, schemas: mcp.NewSchemaCache(),
 		limiters: map[int64]*rate.Limiter{}}
 	h := mcp.NewStreamableHTTPHandler(g.serverFor, &mcp.StreamableHTTPOptions{
 		Stateless: true,
@@ -160,6 +162,13 @@ func (g *Gateway) call(ctx context.Context, agent store.Agent, t store.Tool, arg
 		entry.Status, entry.Error = store.CallUpstreamError, err.Error()
 		return failure("%s is not available. The tool did not run.", t.Server), nil
 	}
+	var approvalID int64
+	if t.RequiresApproval {
+		var blocked *mcp.CallToolResult
+		if args, approvalID, blocked = g.approve(ctx, agent, srv, t, args, &entry); blocked != nil {
+			return blocked, nil
+		}
+	}
 	callCtx, cancel := context.WithTimeout(ctx, g.callTimeout)
 	defer cancel()
 	res, err := g.pool.Call(callCtx, agent.ID, srv, t.Name, args)
@@ -175,6 +184,11 @@ func (g *Gateway) call(ctx context.Context, agent store.Agent, t store.Tool, arg
 	entry.Status, entry.Error = store.CallUpstreamError, err.Error()
 	var connectErr *upstream.ConnectError
 	if errors.As(err, &connectErr) {
+		if approvalID != 0 {
+			if err := g.store.ReturnApproval(context.WithoutCancel(ctx), approvalID); err != nil {
+				slog.Error("return approval", "id", approvalID, "err", err)
+			}
+		}
 		return failure("Could not connect to %s. The tool did not run.", t.Server), nil
 	}
 	if perr, ok := upstream.AsProtocolError(err); ok {
@@ -185,6 +199,65 @@ func (g *Gateway) call(ctx context.Context, agent store.Agent, t store.Tool, arg
 		return failure("%s did not answer in time. The tool may still have run: check before retrying.", t.Server), nil
 	}
 	return failure("The call to %s failed. The tool may have run: check before retrying.", t.Server), nil
+}
+
+// maxReviewable is the most a person can be expected to read before approving.
+const maxReviewable = 16 << 10
+
+// approve lets a call to a guarded tool through only if a person approved it. It
+// returns the arguments to send, which are the ones that person was shown, or
+// the answer to give the agent instead of running the tool.
+func (g *Gateway) approve(ctx context.Context, agent store.Agent, srv store.Server, t store.Tool, args json.RawMessage, entry *store.Call) (json.RawMessage, int64, *mcp.CallToolResult) {
+	entry.Status = store.CallNeedsApproval
+	args, err := canonical(args)
+	if err != nil {
+		entry.Error = err.Error()
+		return nil, 0, failure("The arguments are not valid JSON. The tool did not run.")
+	}
+	if len(args) > maxReviewable {
+		entry.Error = "arguments too long to review"
+		return nil, 0, failure("This tool needs a person's approval, and arguments over %d KB are too long to review. The tool did not run.", maxReviewable>>10)
+	}
+	id, status, err := g.store.ClaimApproval(ctx, agent.ID, srv.ID, t, args, g.approvalTTL)
+	switch {
+	case errors.Is(err, store.ErrTooManyPending):
+		entry.Error = err.Error()
+		return nil, 0, failure("Too many of your calls are already waiting for approval. The tool did not run, and this call was not queued.")
+	case err != nil:
+		slog.Error("claim approval", "agent", agent.Name, "server", t.Server, "tool", t.Name, "err", err)
+		entry.Error = err.Error()
+		return nil, 0, failure("Approval could not be checked. The tool did not run.")
+	case status == store.ApprovalApproved:
+		entry.Status = store.CallOK
+		return args, id, nil
+	case status == store.ApprovalRejected:
+		entry.Status = store.CallRejected
+		return nil, 0, failure("A person rejected this call (request %d). The tool did not run. Do not try to get the same result another way.", id)
+	}
+	return nil, 0, failure("This call needs a person's approval and is waiting for it (request %d). The tool has not run. "+
+		"Once it is approved, repeat the call with exactly the same arguments to run it.", id)
+}
+
+// canonical rewrites JSON so that the same arguments always give the same bytes:
+// keys sorted, no spacing, and of a repeated key only the last. Numbers keep
+// their digits.
+func canonical(args json.RawMessage) (json.RawMessage, error) {
+	if len(args) == 0 {
+		return json.RawMessage("{}"), nil
+	}
+	d := json.NewDecoder(bytes.NewReader(args))
+	d.UseNumber()
+	var v any
+	if err := d.Decode(&v); err != nil {
+		return nil, err
+	}
+	var out bytes.Buffer
+	e := json.NewEncoder(&out)
+	e.SetEscapeHTML(false) // a person reads this
+	if err := e.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSpace(out.Bytes()), nil
 }
 
 func (g *Gateway) log(ctx context.Context, c store.Call) {

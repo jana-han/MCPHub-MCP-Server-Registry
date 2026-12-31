@@ -52,6 +52,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	approvalTTL, err := duration("MCPHUB_APPROVAL_TTL", time.Hour)
+	if err != nil {
+		return err
+	}
 	st, err := store.Open(env("MCPHUB_DB", "mcphub.db"), os.Getenv("MCPHUB_SECRET_KEY"))
 	if err != nil {
 		return err
@@ -68,7 +72,7 @@ func run() error {
 		pool.Monitor(ctx, interval, retention)
 	}()
 
-	srv := &http.Server{Addr: env("MCPHUB_ADDR", "127.0.0.1:8080"), Handler: handler(st, pool, adminToken, callTimeout), ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{Addr: env("MCPHUB_ADDR", "127.0.0.1:8080"), Handler: handler(st, pool, adminToken, callTimeout, approvalTTL), ReadHeaderTimeout: 10 * time.Second}
 	failed := make(chan error, 1)
 	go func() { failed <- srv.ListenAndServe() }()
 	slog.Info("listening", "addr", srv.Addr, "version", version.String())
@@ -85,10 +89,10 @@ func run() error {
 	return err
 }
 
-func handler(st *store.Store, pool *upstream.Pool, adminToken string, callTimeout time.Duration) http.Handler {
+func handler(st *store.Store, pool *upstream.Pool, adminToken string, callTimeout, approvalTTL time.Duration) http.Handler {
 	mux := http.NewServeMux()
-	mux.Handle("/mcp", gateway.Handler(st, pool, callTimeout))
-	mux.Handle("/api/", api.Handler(st, pool, adminToken))
+	mux.Handle("/mcp", gateway.Handler(st, pool, callTimeout, approvalTTL))
+	mux.Handle("/api/", api.Handler(st, pool, adminToken, approvalTTL))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "ok") })
 	mux.Handle("/", dashboard.Handler())
 	return mux

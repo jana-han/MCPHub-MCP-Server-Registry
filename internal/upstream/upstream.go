@@ -292,6 +292,9 @@ func (p *Pool) Monitor(ctx context.Context, interval, logRetention time.Duration
 		if err := p.store.PruneCalls(ctx, time.Now().Add(-logRetention)); err != nil && ctx.Err() == nil {
 			slog.Error("prune call log", "err", err)
 		}
+		if err := p.store.PruneApprovals(ctx); err != nil && ctx.Err() == nil {
+			slog.Error("prune approvals", "err", err)
+		}
 		select {
 		case <-ctx.Done():
 			return

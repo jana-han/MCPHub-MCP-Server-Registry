@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Human approval: mark a tool "Ask before each call", and each call waits for an admin to approve
+  it, with its exact arguments, for one run. New Approvals page, API endpoints and SDK methods, and
+  `MCPHUB_APPROVAL_TTL`. A 0.1.0 database is upgraded when the hub starts.
+- New call statuses `approval_required` and `rejected`.
 - Deployment guide, a Python client example and a fuller README.
 - Example and guide for guarding individual actions with LLM ToolCall.
 

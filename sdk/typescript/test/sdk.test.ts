@@ -92,6 +92,24 @@ test("register, grant, call, audit, revoke", async () => {
   assert.equal(stats.calls24h, 2);
   assert.equal(stats.blocked24h, 1);
 
+  await admin.setGrants("support-agent", "shop", ["refund_order"]);
+  await admin.setRequiresApproval("shop", "refund_order", true);
+  const refund = async () => {
+    const res = await client.callTool({ name: "shop__refund_order", arguments: { orderId: "A-100", amount: 20 } });
+    return JSON.stringify(res.content);
+  };
+  assert.match(await refund(), /waiting for it/);
+  const [request] = await admin.approvals();
+  assert.ok(request);
+  assert.deepEqual([request.tool, request.status, JSON.parse(request.arguments)],
+    ["refund_order", "pending", { orderId: "A-100", amount: 20 }]);
+  await admin.approveCall(request.id);
+  assert.match(await refund(), /Refunded £20.00/);
+  assert.match(await refund(), /waiting for it/);
+  const again = (await admin.approvals()).find((p) => p.status === "pending");
+  await admin.rejectCall(again!.id);
+  assert.match(await refund(), /rejected/);
+
   await admin.deleteAgent("support-agent");
   await assert.rejects(client.listTools());
   await client.close();

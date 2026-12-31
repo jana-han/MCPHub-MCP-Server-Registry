@@ -10,8 +10,9 @@ import (
 	"errors"
 )
 
-// sealer encrypts upstream credentials at rest. The server slug is bound in as
-// associated data, so a ciphertext copied onto another row does not decrypt.
+// sealer encrypts upstream credentials, and the arguments of calls awaiting
+// approval, at rest. What a value belongs to is bound in as associated data, so
+// a ciphertext copied onto another row does not decrypt.
 type sealer struct{ aead cipher.AEAD }
 
 func newSealer(hexKey string) (*sealer, error) {
@@ -30,18 +31,18 @@ func newSealer(hexKey string) (*sealer, error) {
 	return &sealer{aead}, nil
 }
 
-func (s *sealer) seal(slug, plain string) []byte {
+func (s *sealer) seal(owner, plain string) []byte {
 	nonce := make([]byte, s.aead.NonceSize())
 	rand.Read(nonce) // never fails: crypto/rand aborts the program instead
-	return s.aead.Seal(nonce, nonce, []byte(plain), []byte(slug))
+	return s.aead.Seal(nonce, nonce, []byte(plain), []byte(owner))
 }
 
-func (s *sealer) open(slug string, sealed []byte) (string, error) {
+func (s *sealer) open(owner string, sealed []byte) (string, error) {
 	n := s.aead.NonceSize()
 	if len(sealed) < n {
 		return "", errors.New("stored credential is corrupt")
 	}
-	plain, err := s.aead.Open(nil, sealed[:n], sealed[n:], []byte(slug))
+	plain, err := s.aead.Open(nil, sealed[:n], sealed[n:], []byte(owner))
 	if err != nil {
 		return "", errors.New("cannot decrypt stored credential: has MCPHUB_SECRET_KEY changed?")
 	}

@@ -22,15 +22,18 @@ type Tool struct {
 	Definition  json.RawMessage `json:"definition"`
 	Hash        string          `json:"hash"`
 	State       string          `json:"state"`
+	// RequiresApproval means a person must approve every call.
+	RequiresApproval bool `json:"requiresApproval"`
 }
 
 const toolCols = `s.slug, t.name, t.description, t.definition, t.hash,
-	CASE WHEN t.approved_hash IS NULL THEN 'new' WHEN t.approved_hash = t.hash THEN 'approved' ELSE 'changed' END`
+	CASE WHEN t.approved_hash IS NULL THEN 'new' WHEN t.approved_hash = t.hash THEN 'approved' ELSE 'changed' END,
+	EXISTS (SELECT 1 FROM guarded_tools x WHERE x.server_id = t.server_id AND x.tool = t.name)`
 
 func scanTool(r *sql.Rows) (Tool, error) {
 	var t Tool
 	var def string
-	err := r.Scan(&t.Server, &t.Name, &t.Description, &def, &t.Hash, &t.State)
+	err := r.Scan(&t.Server, &t.Name, &t.Description, &def, &t.Hash, &t.State, &t.RequiresApproval)
 	t.Definition = json.RawMessage(def)
 	return t, err
 }

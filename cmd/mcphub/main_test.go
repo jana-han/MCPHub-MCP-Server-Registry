@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -41,7 +42,7 @@ func newHub(t *testing.T) *hub {
 		t.Fatal(err)
 	}
 	pool := upstream.NewPool(st)
-	srv := httptest.NewServer(handler(st, pool, adminToken, 500*time.Millisecond))
+	srv := httptest.NewServer(handler(st, pool, adminToken, 500*time.Millisecond, time.Hour))
 	t.Cleanup(func() { srv.Close(); pool.Close(); st.Close() })
 	return &hub{t, srv.URL, path}
 }
@@ -147,6 +148,7 @@ type fake struct {
 	runs     atomic.Int32
 	sessions sync.Map // session IDs that made calls
 	header   atomic.Value
+	args     atomic.Value // arguments of the last call, as received
 }
 
 func newFake(t *testing.T) *fake {
@@ -181,6 +183,7 @@ func (f *fake) tool(name, description string) {
 	f.server.AddTool(&mcp.Tool{Name: name, Description: description, InputSchema: m{"type": "object"}},
 		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			f.runs.Add(1)
+			f.args.Store(string(req.Params.Arguments))
 			f.sessions.Store(req.Session.ID(), true)
 			switch name {
 			case "slow":
@@ -612,6 +615,7 @@ func TestRunChecksItsConfiguration(t *testing.T) {
 		{"MCPHUB_SECRET_KEY", "", "secret key"},
 		{"MCPHUB_CALL_TIMEOUT", "10", "MCPHUB_CALL_TIMEOUT"},
 		{"MCPHUB_HEALTH_INTERVAL", "0s", "MCPHUB_HEALTH_INTERVAL"},
+		{"MCPHUB_APPROVAL_TTL", "soon", "MCPHUB_APPROVAL_TTL"},
 		{"MCPHUB_LOG_RETENTION", "-1h", "MCPHUB_LOG_RETENTION"},
 		{"MCPHUB_ADDR", "nowhere:99999999", "listen"},
 	} {
@@ -624,5 +628,219 @@ func TestRunChecksItsConfiguration(t *testing.T) {
 				t.Fatalf("err = %v, want one naming %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func callWith(t *testing.T, s *mcp.ClientSession, name, args string) (text string, isError bool) {
+	t.Helper()
+	res, err := s.CallTool(context.Background(), &mcp.CallToolParams{Name: name, Arguments: json.RawMessage(args)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res.Content[0].(*mcp.TextContent).Text, res.IsError
+}
+
+func (h *hub) approvals() []store.Approval {
+	h.t.Helper()
+	var out []store.Approval
+	h.do("GET", "/api/approvals", nil, &out, 200)
+	return out
+}
+
+func (h *hub) decide(id int64, verb string, want int) {
+	h.t.Helper()
+	h.do("POST", fmt.Sprintf("/api/approvals/%d/%s", id, verb), nil, nil, want)
+}
+
+// guarded is a hub with one agent whose crm__write needs approval.
+func guarded(t *testing.T) (*hub, *fake, *mcp.ClientSession) {
+	h, f := newHub(t), newFake(t)
+	h.register("crm", f.url)
+	key := h.agent("a", 1000)
+	h.grant("a", "crm", "*")
+	h.do("PATCH", "/api/servers/crm/tools/write", m{"requiresApproval": true}, nil, 204)
+	return h, f, h.connect(key)
+}
+
+func mustWait(t *testing.T, s *mcp.ClientSession, args string) {
+	t.Helper()
+	if text, isErr := callWith(t, s, "crm__write", args); !isErr || !strings.Contains(text, "waiting for it") {
+		t.Fatalf("call with %s = %q, %v, want it to wait", args, text, isErr)
+	}
+}
+
+func TestGuardedCallRunsOnceAfterApproval(t *testing.T) {
+	h, f, s := guarded(t)
+	if text, _ := call(t, s, "crm__read"); text != "ran read" {
+		t.Fatalf("unguarded tool = %q", text)
+	}
+	const sent = `{"b": "<x>", "amount": 9007199254740993, "a": 1, "a": 2}`
+	mustWait(t, s, sent)
+	mustWait(t, s, `{"a":2,"amount":9007199254740993,"b":"<x>"}`) // the same call, written another way
+	got := h.approvals()
+	if len(got) != 1 || got[0].Agent != "a" || got[0].Server != "crm" || got[0].Tool != "write" || got[0].Status != "pending" {
+		t.Fatalf("approvals = %+v", got)
+	}
+	// The approver is shown every digit, and the value that counts.
+	if want := "{\n  \"a\": 2,\n  \"amount\": 9007199254740993,\n  \"b\": \"<x>\"\n}"; got[0].Arguments != want {
+		t.Fatalf("shown %s", got[0].Arguments)
+	}
+	if f.runs.Load() != 1 {
+		t.Fatal("the tool ran before approval")
+	}
+
+	h.decide(got[0].ID, "approve", 204)
+	h.decide(got[0].ID, "approve", 409)
+	mustWait(t, s, `{"a":2,"amount":9007199254740994,"b":"<x>"}`) // other arguments are another call
+	if text, isErr := callWith(t, s, "crm__write", sent); isErr || text != "ran write" {
+		t.Fatalf("approved call = %q, %v", text, isErr)
+	}
+	if want := `{"a":2,"amount":9007199254740993,"b":"<x>"}`; f.args.Load() != want {
+		t.Fatalf("sent %s, want what was approved: %s", f.args.Load(), want)
+	}
+	mustWait(t, s, sent) // once means once
+	if f.runs.Load() != 2 {
+		t.Fatalf("ran %d times, want 2", f.runs.Load())
+	}
+
+	statuses := []string{}
+	for _, c := range h.calls("") {
+		if c.Tool == "write" {
+			statuses = append(statuses, c.Status)
+		}
+	}
+	w := store.CallNeedsApproval
+	if want := []string{w, store.CallOK, w, w, w}; !slices.Equal(statuses, want) {
+		t.Fatalf("log = %v, want %v", statuses, want)
+	}
+	var st store.Stats
+	h.do("GET", "/api/stats", nil, &st, 200)
+	if st.CallsToApprove != 2 {
+		t.Fatalf("%d calls to approve, want 2", st.CallsToApprove)
+	}
+}
+
+func TestOneApprovalAllowsOneOfManyConcurrentCalls(t *testing.T) {
+	h, f, s := guarded(t)
+	mustWait(t, s, `{}`)
+	h.decide(h.approvals()[0].ID, "approve", 204)
+	var wg sync.WaitGroup
+	for range 20 {
+		wg.Go(func() {
+			if _, err := s.CallTool(context.Background(), &mcp.CallToolParams{Name: "crm__write", Arguments: m{}}); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if f.runs.Load() != 1 {
+		t.Fatalf("one approval ran the tool %d times", f.runs.Load())
+	}
+}
+
+func TestRejectedCallStaysRejected(t *testing.T) {
+	h, f, s := guarded(t)
+	mustWait(t, s, `{}`)
+	id := h.approvals()[0].ID
+	h.decide(id, "approve", 204)
+	h.decide(id, "reject", 204) // an unused approval can be taken back
+	h.decide(id, "approve", 409)
+	for range 2 {
+		if text, isErr := callWith(t, s, "crm__write", `{}`); !isErr || !strings.Contains(text, "rejected") {
+			t.Fatalf("rejected call = %q, %v", text, isErr)
+		}
+	}
+	if f.runs.Load() != 0 || len(h.approvals()) != 1 || len(h.calls("status=rejected")) != 2 {
+		t.Fatal("a rejected call ran, queued again or was not logged")
+	}
+}
+
+func TestApprovalBelongsToOneAgent(t *testing.T) {
+	h, f, s := guarded(t)
+	key := h.agent("b", 100)
+	h.grant("b", "crm", "*")
+	mustWait(t, s, `{}`)
+	h.decide(h.approvals()[0].ID, "approve", 204)
+	mustWait(t, h.connect(key), `{}`)
+	h.grant("a", "crm") // revoking the grant beats the approval
+	if _, err := s.CallTool(context.Background(), &mcp.CallToolParams{Name: "crm__write", Arguments: m{}}); err == nil {
+		t.Fatal("approved call worked without a grant")
+	}
+	if f.runs.Load() != 0 {
+		t.Fatal("the tool ran")
+	}
+}
+
+func TestApprovalDoesNotCarryOverToAChangedTool(t *testing.T) {
+	h, f, s := guarded(t)
+	mustWait(t, s, `{}`)
+	h.decide(h.approvals()[0].ID, "approve", 204)
+	f.tool("write", "Writes somewhere else")
+	h.do("POST", "/api/servers/crm/sync", nil, nil, 200)
+	var tools []store.Tool
+	h.do("GET", "/api/tools?q=somewhere", nil, &tools, 200)
+	if !tools[0].RequiresApproval {
+		t.Fatal("the changed tool lost its mark")
+	}
+	h.do("POST", "/api/servers/crm/tools/write/approve", m{"hash": tools[0].Hash}, nil, 204)
+	mustWait(t, s, `{}`)
+}
+
+func TestApprovalIsReturnedOnlyIfTheToolDidNotRun(t *testing.T) {
+	h, f, s := guarded(t)
+	mustWait(t, s, `{}`)
+	h.decide(h.approvals()[0].ID, "approve", 204)
+	f.mu.Lock()
+	working := f.handler
+	f.handler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "down", 503) })
+	f.mu.Unlock()
+	if text, _ := callWith(t, s, "crm__write", `{}`); !strings.Contains(text, "did not run") {
+		t.Fatalf("call to a server that is down = %q", text)
+	}
+	f.mu.Lock()
+	f.handler = working
+	f.mu.Unlock()
+	if text, isErr := callWith(t, s, "crm__write", `{}`); isErr {
+		t.Fatalf("the approval was lost: %q", text)
+	}
+
+	f.tool("slow", "Slow")
+	h.do("POST", "/api/servers/crm/sync", nil, nil, 200)
+	var tools []store.Tool
+	h.do("GET", "/api/tools?q=slow", nil, &tools, 200)
+	h.do("POST", "/api/servers/crm/tools/slow/approve", m{"hash": tools[0].Hash}, nil, 204)
+	h.do("PATCH", "/api/servers/crm/tools/slow", m{"requiresApproval": true}, nil, 204)
+	callWith(t, s, "crm__slow", `{}`)
+	h.decide(h.approvals()[0].ID, "approve", 204)
+	if text, _ := callWith(t, s, "crm__slow", `{}`); !strings.Contains(text, "may still have run") {
+		t.Fatalf("slow call = %q", text)
+	}
+	if text, _ := callWith(t, s, "crm__slow", `{}`); !strings.Contains(text, "waiting for it") {
+		t.Fatalf("a call that may have run could run again: %q", text)
+	}
+}
+
+func TestApprovalLimits(t *testing.T) {
+	h, f, s := guarded(t)
+	if text, _ := callWith(t, s, "crm__write", `{"x":"`+strings.Repeat("y", 17<<10)+`"}`); !strings.Contains(text, "too long to review") {
+		t.Fatalf("huge call = %q", text)
+	}
+	for i := range 20 {
+		mustWait(t, s, fmt.Sprintf(`{"i":%d}`, i))
+	}
+	if text, _ := callWith(t, s, "crm__write", `{"i":20}`); !strings.Contains(text, "Too many") {
+		t.Fatalf("21st call = %q", text)
+	}
+	if len(h.approvals()) != 20 {
+		t.Fatal("the queue is not bounded")
+	}
+	h.do("PATCH", "/api/servers/crm/tools/none", m{"requiresApproval": true}, nil, 404)
+	h.do("PATCH", "/api/servers/crm/tools/write", m{}, nil, 400)
+	h.decide(999, "approve", 409)
+	h.do("POST", "/api/approvals/x/approve", nil, nil, 400)
+
+	h.do("PATCH", "/api/servers/crm/tools/write", m{"requiresApproval": false}, nil, 204)
+	if text, _ := callWith(t, s, "crm__write", `{"i":0}`); text != "ran write" || f.runs.Load() != 1 || len(h.approvals()) != 0 {
+		t.Fatalf("after unmarking, call = %q", text)
 	}
 }
