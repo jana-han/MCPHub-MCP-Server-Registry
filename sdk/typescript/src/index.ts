@@ -219,7 +219,7 @@ export class McpHubAdmin {
  * `<server>__<tool>`.
  */
 export async function connectAgent(options: { baseUrl: string; apiKey: string; name?: string }): Promise<Client> {
-  const client = new Client({ name: options.name ?? "mcphub-agent", version: "0.1.0" });
+  const client = new Client({ name: options.name ?? "mcphub-agent", version: "0.2.0" });
   await client.connect(
     new StreamableHTTPClientTransport(new URL(`${options.baseUrl.replace(/\/+$/, "")}/mcp`), {
       requestInit: { headers: { Authorization: `Bearer ${options.apiKey}` } },

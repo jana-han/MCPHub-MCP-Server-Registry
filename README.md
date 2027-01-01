@@ -25,7 +25,7 @@ and logs every call.
                    └──────────────────────────────────┘
 ```
 
-**Status:** early (0.1). It works and is tested end to end, but has not been run in production.
+**Status:** early (0.2). It works and is tested end to end, but has not been run in production.
 
 ## What it does
 
