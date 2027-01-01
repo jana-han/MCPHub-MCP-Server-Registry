@@ -61,6 +61,29 @@ soon after the request expires. Grants, tool review and rate limits still apply 
 The mark is kept by tool name, so a server cannot clear it by withdrawing the tool and listing it
 again. A server that offers the same action under a *new* name can only do so after tool review.
 
+## OAuth to upstream servers
+
+An admin signs in once for each server, and its agents share that sign-in. The flow follows the MCP
+authorization specification, using the official SDK: the hub discovers the provider, registers
+itself if the provider allows it, and uses PKCE.
+
+- **Only the browser that started can finish.** The sign-in is tied to a cookie as well as the OAuth
+  state. Otherwise one admin could have another sign in with their own account.
+- **Tokens stay with one address.** They are encrypted together with the server's URL. Changing the
+  URL ends the sign-in, including one that is under way.
+- **One refresh at a time.** Providers replace the refresh token on each use, and may revoke
+  everything when an old one is used again.
+- **Private providers do not work.** The SDK refuses to look for a provider on a private address, so
+  that a server cannot use the hub to reach into your network. Loopback is allowed, for testing.
+
+## Admins
+
+Each admin has a token, stored as a hash, and one of three roles that include each other: viewer,
+approver, admin. Every successful change is logged with who made it. The log names what changed, not
+the values, as those can be credentials. Viewers do not see the arguments of waiting calls.
+
+`MCPHUB_ADMIN_TOKEN` is always an admin, called root, so nobody can be locked out.
+
 ## Languages
 
 Go for the hub, and TypeScript for the SDK. The dashboard is plain JavaScript, embedded in the

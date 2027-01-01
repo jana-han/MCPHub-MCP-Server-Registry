@@ -65,6 +65,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	publicURL = strings.TrimRight(publicURL, "/")
 	registryURL, err := webURL("MCPHUB_REGISTRY_URL", registry.Default)
 	if err != nil {
 		return err
@@ -132,10 +133,9 @@ func env(name, fallback string) string {
 	return fallback
 }
 
-// webURL reads a URL without a trailing slash. Errors leave the value out, as a
-// webhook's is a secret.
+// webURL reads a URL. Errors leave the value out, as a webhook's is a secret.
 func webURL(name, fallback string) (string, error) {
-	v := strings.TrimRight(env(name, fallback), "/")
+	v := env(name, fallback)
 	if v == "" {
 		return "", nil
 	}
