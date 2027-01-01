@@ -26,7 +26,7 @@ func setup(t *testing.T, url string) (*Pool, *store.Store, store.Server) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := NewPool(st)
+	p := NewPool(st, nil)
 	t.Cleanup(func() { p.Close(); st.Close() })
 	if err := st.CreateServer(ctx, store.Server{Slug: "s", Name: "s", URL: url, Tags: []string{}}, ""); err != nil {
 		t.Fatal(err)

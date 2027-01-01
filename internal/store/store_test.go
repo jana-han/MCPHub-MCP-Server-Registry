@@ -230,7 +230,7 @@ func TestDatabaseFromAnOlderVersionIsUpgraded(t *testing.T) {
 	s.Close()
 	s = open(t, path, keyA)
 	a, srv, refund := approvalFixture(t, s)
-	id, _, err := s.ClaimApproval(ctx, a.ID, srv.ID, refund, []byte(`{}`), time.Hour)
+	id, _, _, err := s.ClaimApproval(ctx, a.ID, srv.ID, refund, []byte(`{}`), time.Hour)
 	must(t, err)
 	decide(t, s, id, time.Hour)
 	_, err = s.CreateAdmin(ctx, "ada", RoleViewer)

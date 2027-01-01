@@ -19,6 +19,8 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/jana-han/MCPHub-MCP-Server-Registry/internal/notify"
+	"github.com/jana-han/MCPHub-MCP-Server-Registry/internal/registry"
 	"github.com/jana-han/MCPHub-MCP-Server-Registry/internal/store"
 	"github.com/jana-han/MCPHub-MCP-Server-Registry/internal/upstream"
 )
@@ -29,9 +31,10 @@ import (
 const adminToken = "test-admin-token-0123456789"
 
 type hub struct {
-	t      *testing.T
-	url    string
-	dbPath string
+	t       *testing.T
+	url     string
+	dbPath  string
+	notices chan notify.Message // what the webhook received
 }
 
 func newHub(t *testing.T) *hub {
@@ -41,10 +44,22 @@ func newHub(t *testing.T) *hub {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pool := upstream.NewPool(st)
-	srv := httptest.NewServer(handler(st, pool, adminToken, 500*time.Millisecond, time.Hour))
-	t.Cleanup(func() { srv.Close(); pool.Close(); st.Close() })
-	return &hub{t, srv.URL, path}
+	h := &hub{t: t, dbPath: path, notices: make(chan notify.Message, 100)}
+	webhook := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		var m notify.Message
+		json.NewDecoder(r.Body).Decode(&m)
+		h.notices <- m
+	}))
+	notifier := notify.New(webhook.URL, "http://hub")
+	ctx, cancel := context.WithCancel(context.Background())
+	go notifier.Run(ctx)
+	pool := upstream.NewPool(st, notifier)
+	srv := httptest.NewUnstartedServer(nil)
+	h.url = "http://" + srv.Listener.Addr().String()
+	srv.Config.Handler = handler(config{st, pool, notifier, registry.New("http://127.0.0.1:1"), adminToken, h.url, 500 * time.Millisecond, time.Hour})
+	srv.Start()
+	t.Cleanup(func() { srv.Close(); pool.Close(); cancel(); webhook.Close(); st.Close() })
+	return h
 }
 
 // do calls the admin API and fails the test unless it answers with want.
@@ -471,6 +486,8 @@ func TestAPIRejects(t *testing.T) {
 		{"POST", "/api/servers", m{"slug": "x", "url": "file:///etc/passwd"}, 400},
 		{"POST", "/api/servers", m{"slug": "x", "url": "http://user:pw@host/"}, 400},
 		{"POST", "/api/servers", m{"slug": "crm", "url": f.url}, 409},
+		{"POST", "/api/servers", m{"slug": "x", "url": "https://{tenant}.example.com/mcp"}, 400},
+		{"DELETE", "/api/servers/crm/oauth", nil, 404},
 		{"POST", "/api/servers", m{"slug": "x", "url": f.url, "typo": 1}, 400},
 		{"POST", "/api/servers", m{"slug": "x", "url": f.url, "auth": m{"header": "X", "value": "a\r\nb"}}, 400},
 		{"POST", "/api/agents", m{"name": "a"}, 409},
@@ -621,6 +638,8 @@ func TestRunChecksItsConfiguration(t *testing.T) {
 		{"MCPHUB_CALL_TIMEOUT", "10", "MCPHUB_CALL_TIMEOUT"},
 		{"MCPHUB_HEALTH_INTERVAL", "0s", "MCPHUB_HEALTH_INTERVAL"},
 		{"MCPHUB_APPROVAL_TTL", "soon", "MCPHUB_APPROVAL_TTL"},
+		{"MCPHUB_PUBLIC_URL", "hub.example.com", "MCPHUB_PUBLIC_URL"},
+		{"MCPHUB_WEBHOOK_URL", "ftp://x", "MCPHUB_WEBHOOK_URL"},
 		{"MCPHUB_LOG_RETENTION", "-1h", "MCPHUB_LOG_RETENTION"},
 		{"MCPHUB_ADDR", "nowhere:99999999", "listen"},
 	} {
@@ -871,9 +890,9 @@ func TestRoles(t *testing.T) {
 		"GET /api/tools": "viewer", "GET /api/agents": "viewer", "GET /api/agents/a": "viewer", "GET /api/calls": "viewer",
 		"GET /api/approvals": "approver", "POST /api/approvals/999/approve": "approver", "POST /api/approvals/999/reject": "approver",
 		"POST /api/servers": "admin", "PATCH /api/servers/x": "admin", "DELETE /api/servers/x": "admin", "POST /api/servers/x/sync": "admin",
-		"POST /api/servers/x/tools/y/approve": "admin", "PATCH /api/servers/x/tools/y": "admin",
+		"POST /api/servers/x/oauth": "admin", "DELETE /api/servers/x/oauth": "admin", "POST /api/servers/x/tools/y/approve": "admin", "PATCH /api/servers/x/tools/y": "admin",
 		"POST /api/agents": "admin", "DELETE /api/agents/x": "admin", "POST /api/agents/x/rotate-key": "admin", "PUT /api/agents/x/grants/y": "admin",
-		"GET /api/admins": "admin", "POST /api/admins": "admin", "DELETE /api/admins/x": "admin", "GET /api/changes": "admin",
+		"GET /api/registry": "admin", "GET /api/admins": "admin", "POST /api/admins": "admin", "DELETE /api/admins/x": "admin", "GET /api/changes": "admin",
 	} {
 		method, path, _ := strings.Cut(route, " ")
 		for role, token := range tokens {
@@ -939,4 +958,40 @@ func TestChangesAreLoggedWithWhoMadeThem(t *testing.T) {
 	if len(log) != 2 || log[0].Action != "approve call" {
 		t.Fatalf("second page = %+v", log)
 	}
+}
+
+func TestPeopleAreNotifiedOnce(t *testing.T) {
+	h, f, s := guarded(t)
+	expect := func(event, text string) {
+		t.Helper()
+		select {
+		case m := <-h.notices:
+			if m.Event != event || !strings.Contains(m.Text, text) || strings.Contains(m.Text, "secret-argument") {
+				t.Fatalf("notice = %+v, want %s: %s", m, event, text)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no %s notice", event)
+		}
+	}
+	mustWait(t, s, `{"q":"secret-argument"}`)
+	expect(notify.ApprovalRequested, "a wants to call crm__write")
+	mustWait(t, s, `{"q":"secret-argument"}`) // asking again tells nobody again
+
+	f.tool("extra", "New")
+	h.do("POST", "/api/servers/crm/sync", nil, nil, 200)
+	expect(notify.ToolsToReview, "crm has new or changed tools")
+	h.do("POST", "/api/servers/crm/sync", nil, nil, 200)
+
+	f.mu.Lock()
+	f.handler = http.NotFoundHandler()
+	f.mu.Unlock()
+	h.do("POST", "/api/servers/crm/sync", nil, nil, 200)
+	expect(notify.ServerUnhealthy, "crm stopped answering")
+	h.do("POST", "/api/servers/crm/sync", nil, nil, 200)
+	select {
+	case m := <-h.notices:
+		t.Fatalf("notified again: %+v", m)
+	case <-time.After(100 * time.Millisecond):
+	}
+	h.do("GET", "/api/registry?q=x", nil, nil, 502) // unreachable, and said so
 }

@@ -97,3 +97,10 @@ CREATE TABLE IF NOT EXISTS audit (
   action TEXT NOT NULL,
   target TEXT NOT NULL
 );
+
+-- A server the hub has signed in to with OAuth. One sign-in serves all agents.
+CREATE TABLE IF NOT EXISTS oauth (
+  server_id    INTEGER PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE,
+  grant_data   BLOB NOT NULL,                -- AES-256-GCM sealed JSON: client and tokens
+  connected_at INTEGER NOT NULL              -- also tells one sign-in from the next
+);

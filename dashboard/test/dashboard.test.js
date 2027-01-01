@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
+import { createServer as createHttp } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,7 +12,7 @@ import { chromium } from "playwright";
 const token = "dashboard-test-admin-token";
 const dir = mkdtempSync(join(tmpdir(), "mcphub-ui-"));
 const children = [];
-let hub, demo, browser, page, problems;
+let hub, demo, provider, browser, page, problems;
 
 const freePort = () => new Promise((resolve) => {
   const s = createServer().listen(0, "127.0.0.1", () => {
@@ -19,6 +20,48 @@ const freePort = () => new Promise((resolve) => {
     s.close(() => resolve(port));
   });
 });
+
+// A registry with one server, which is its own MCP server and OAuth provider.
+async function startProvider() {
+  const tokens = new Set();
+  const server = createHttp(async (req, res) => {
+    const at = new URL(req.url, provider);
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const json = (v, status = 200) => res.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(v));
+    switch (at.pathname) {
+      case "/v0.1/servers":
+        return json({ servers: [{ server: { name: "com.notes/mcp", title: "Notes", description: "<b>Your notes</b>", version: "1.0.0",
+          remotes: [{ type: "streamable-http", url: `${provider}/mcp` }] } }], metadata: {} });
+      case "/.well-known/oauth-protected-resource/mcp":
+        return json({ resource: `${provider}/mcp`, authorization_servers: [provider] });
+      case "/.well-known/oauth-authorization-server":
+        return json({ issuer: provider, authorization_endpoint: `${provider}/authorize`, token_endpoint: `${provider}/token`,
+          registration_endpoint: `${provider}/register`, response_types_supported: ["code"], code_challenge_methods_supported: ["S256"] });
+      case "/register":
+        return json({ ...JSON.parse(body), client_id: "hub" }, 201);
+      case "/authorize": {
+        const back = `${at.searchParams.get("redirect_uri")}?code=c&state=${at.searchParams.get("state")}`;
+        return res.writeHead(200, { "Content-Type": "text/html" }).end(`<a href="${back.replace("&", "&amp;")}">Allow</a>`);
+      }
+      case "/token":
+        tokens.add("Bearer t");
+        return json({ access_token: "t", token_type: "Bearer" });
+      case "/mcp": {
+        if (!tokens.has(req.headers.authorization)) return res.writeHead(401, { "WWW-Authenticate": "Bearer" }).end();
+        const { id, method } = body ? JSON.parse(body) : {};
+        if (id === undefined) return res.writeHead(req.method === "POST" ? 202 : 405).end();
+        if (method === "initialize") return json({ jsonrpc: "2.0", id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "notes", version: "1" } } });
+        if (method === "tools/list") return json({ jsonrpc: "2.0", id, result: { tools: [{ name: "list_notes", inputSchema: { type: "object" } }] } });
+        return json({ jsonrpc: "2.0", id, error: { code: -32601, message: "no" } });
+      }
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  provider = `http://127.0.0.1:${server.address().port}`;
+  children.push({ once: (_, done) => { server.close(done); server.closeAllConnections(); }, kill() {} });
+}
 
 async function api(method, path, body) {
   const res = await fetch(`${hub}/api/${path}`, {
@@ -31,9 +74,10 @@ async function api(method, path, body) {
 before(async () => {
   execFileSync("go", ["build", "-o", dir, "./cmd/mcphub", "./examples/demo-server"], { cwd: join(import.meta.dirname, "../.."), stdio: "inherit" });
   const [hubAddr, demoAddr] = [`127.0.0.1:${await freePort()}`, `127.0.0.1:${await freePort()}`];
+  await startProvider();
   const start = (name, env) => children.push(spawn(join(dir, name), { env: { ...process.env, ...env }, stdio: "ignore" }));
   start("demo-server", { DEMO_ADDR: demoAddr });
-  start("mcphub", { MCPHUB_ADDR: hubAddr, MCPHUB_ADMIN_TOKEN: token, MCPHUB_SECRET_KEY: "ab".repeat(32), MCPHUB_DB: join(dir, "hub.db") });
+  start("mcphub", { MCPHUB_ADDR: hubAddr, MCPHUB_PUBLIC_URL: `http://${hubAddr}`, MCPHUB_REGISTRY_URL: provider, MCPHUB_ADMIN_TOKEN: token, MCPHUB_SECRET_KEY: "ab".repeat(32), MCPHUB_DB: join(dir, "hub.db") });
   hub = `http://${hubAddr}`;
   demo = `http://${demoAddr}/mcp`;
   for (const url of [`${hub}/healthz`, demo]) {
@@ -178,6 +222,28 @@ test("an approver is offered only what they may do", async () => {
   }
   await page.goto(`${hub}/#admins`); // typed by hand: sent to a page they may see
   await page.getByRole("heading", { name: "Servers" }).waitFor();
+});
+
+test("find a server in the registry, register it and sign in with OAuth", async () => {
+  await signIn();
+  await page.getByRole("link", { name: "Registry" }).click();
+  await page.getByText("<b>Your notes</b>").waitFor(); // as text
+  await page.getByRole("button", { name: "Use" }).click();
+  await page.getByText("From the registry: com.notes/mcp").waitFor();
+  assert.equal(await page.getByLabel("Slug").inputValue(), "notes");
+  await page.getByRole("button", { name: "Register" }).click();
+  const row = page.getByRole("row", { name: /^notes/ });
+  await row.getByText("Sign in with OAuth").click();
+  await row.getByRole("button", { name: "Continue" }).click();
+  await page.getByRole("link", { name: "Allow" }).click();
+  await row.getByText("Signed in with OAuth.").waitFor();
+  await row.getByRole("cell", { name: "healthy", exact: true }).waitFor();
+  assert.ok(!(await page.evaluate(() => document.cookie)), "the page can read the sign-in cookie");
+
+  page.removeAllListeners("dialog");
+  page.on("dialog", (d) => d.accept());
+  await row.getByRole("button", { name: "Sign out" }).click();
+  await row.getByText("Signed in with OAuth.").waitFor({ state: "detached" });
 });
 
 test("signing out forgets the token", async () => {

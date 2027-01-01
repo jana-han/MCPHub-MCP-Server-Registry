@@ -20,6 +20,7 @@ import (
 
 	"golang.org/x/net/http/httpguts"
 
+	"github.com/jana-han/MCPHub-MCP-Server-Registry/internal/registry"
 	"github.com/jana-han/MCPHub-MCP-Server-Registry/internal/store"
 	"github.com/jana-han/MCPHub-MCP-Server-Registry/internal/upstream"
 )
@@ -36,6 +37,8 @@ const (
 type api struct {
 	store       *store.Store
 	pool        *upstream.Pool
+	registry    *registry.Client
+	publicURL   string
 	approvalTTL time.Duration
 }
 
@@ -49,17 +52,20 @@ type requestKey struct{}
 
 func from(r *http.Request) *request { return r.Context().Value(requestKey{}).(*request) }
 
-// Handler serves /api/. Every route needs adminToken or the token of a named
+// CallbackPath is where OAuth providers send the admin back to.
+const CallbackPath = "/oauth/callback"
+
+// Handler serves /api/ and CallbackPath. Every /api/ route needs adminToken or the token of a named
 // admin whose role allows it.
-func Handler(st *store.Store, pool *upstream.Pool, adminToken string, approvalTTL time.Duration) http.Handler {
-	a := &api{st, pool, approvalTTL}
+func Handler(st *store.Store, pool *upstream.Pool, reg *registry.Client, adminToken, publicURL string, approvalTTL time.Duration) http.Handler {
+	a := &api{st, pool, reg, publicURL, approvalTTL}
 	mux := http.NewServeMux()
 	// An action names a change for the log; reads have none.
 	handle := func(pattern string, role store.Role, action string, fn func(*http.Request) (any, error)) {
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 			req := from(r)
 			if !req.admin.Role.Includes(role) {
-				respond(w, r, nil, &apiError{http.StatusForbidden, fmt.Sprintf("this needs the %s role; yours is %s", role, req.admin.Role)})
+				respond(w, r, nil, forbidden(role, req.admin.Role))
 				return
 			}
 			r.Body = http.MaxBytesReader(w, r.Body, maxBody)
@@ -86,10 +92,19 @@ func Handler(st *store.Store, pool *upstream.Pool, adminToken string, approvalTT
 	change("PATCH /api/servers/{server}", "change server", a.updateServer)
 	change("DELETE /api/servers/{server}", "delete server", a.deleteServer)
 	change("POST /api/servers/{server}/sync", "sync server", a.syncServer)
+	mux.HandleFunc("POST /api/servers/{server}/oauth", a.startSignIn)
+	change("DELETE /api/servers/{server}/oauth", "sign out of server", a.signOut)
 	change("POST /api/servers/{server}/tools/{tool}/approve", "approve tool definition", a.approveTool)
 	change("PATCH /api/servers/{server}/tools/{tool}", "require approval", a.updateTool)
 	view("GET /api/tools", func(r *http.Request) (any, error) {
 		return a.store.Tools(r.Context(), r.FormValue("server"), r.FormValue("q"))
+	})
+	handle("GET /api/registry", store.RoleAdmin, "", func(r *http.Request) (any, error) {
+		page, err := a.registry.Search(r.Context(), r.FormValue("q"), r.FormValue("cursor"))
+		if err != nil {
+			return nil, &apiError{http.StatusBadGateway, "could not search the registry: " + err.Error()}
+		}
+		return page, nil
 	})
 	view("GET /api/agents", func(r *http.Request) (any, error) { return a.store.Agents(r.Context()) })
 	change("POST /api/agents", "create agent", a.createAgent)
@@ -111,6 +126,10 @@ func Handler(st *store.Store, pool *upstream.Pool, adminToken string, approvalTT
 
 	want := sha256.Sum256([]byte(adminToken))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == CallbackPath {
+			a.finishSignIn(w, r)
+			return
+		}
 		scheme, token, _ := strings.Cut(r.Header.Get("Authorization"), " ")
 		got := sha256.Sum256([]byte(token))
 		admin, err := store.Admin{Name: root, Role: store.RoleAdmin}, error(nil)
@@ -138,6 +157,10 @@ func (e *apiError) Error() string { return e.msg }
 
 func badRequest(format string, args ...any) error {
 	return &apiError{http.StatusBadRequest, fmt.Sprintf(format, args...)}
+}
+
+func forbidden(need, have store.Role) error {
+	return &apiError{http.StatusForbidden, fmt.Sprintf("this needs the %s role; yours is %s", need, have)}
 }
 
 func respond(w http.ResponseWriter, r *http.Request, v any, err error) {
@@ -246,6 +269,9 @@ func (in serverInput) applyTo(srv *store.Server) error {
 	}
 	if in.Enabled != nil {
 		srv.Enabled = *in.Enabled
+	}
+	if strings.ContainsAny(srv.URL, "{}") {
+		return badRequest("fill in the {placeholders} in the url")
 	}
 	u, err := url.Parse(srv.URL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {

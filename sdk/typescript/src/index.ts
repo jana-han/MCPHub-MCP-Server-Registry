@@ -10,6 +10,8 @@ export interface Server {
   /** Name of the credential header sent upstream. The value is never returned. */
   authHeader?: string;
   enabled: boolean;
+  /** The hub is signed in with OAuth, which is done in the dashboard. */
+  oauth: boolean;
   health: "unknown" | "healthy" | "unhealthy";
   lastError?: string;
   lastCheckedAt?: string;
@@ -31,6 +33,19 @@ export interface ServerInput {
   description?: string;
   tags?: string[];
   auth?: { header: string; value: string };
+}
+
+/** A server in a public registry, as its publisher describes it. */
+export interface Listing {
+  name: string;
+  title?: string;
+  description: string;
+  version: string;
+  website?: string;
+  repository?: string;
+  /** May have {placeholders} to fill in. */
+  url: string;
+  headers?: { name: string; description?: string; required: boolean }[];
 }
 
 export type ServerUpdate = Partial<Omit<ServerInput, "slug">> & { enabled?: boolean };
@@ -158,6 +173,15 @@ export class McpHubAdmin {
   }
   syncServer(slug: string): Promise<Server> {
     return this.#request("POST", path`servers/${slug}/sync`);
+  }
+
+  /** Forget the OAuth sign-in to a server. */
+  signOutServer(slug: string): Promise<void> {
+    return this.#request("DELETE", path`servers/${slug}/oauth`);
+  }
+  /** Search the public registry by name. A page can be empty and still have a `next`. */
+  searchRegistry(filter: { q?: string; cursor?: string } = {}): Promise<{ servers: Listing[]; next?: string }> {
+    return this.#request("GET", `registry${search(filter)}`);
   }
 
   tools(filter: { server?: string; q?: string } = {}): Promise<Tool[]> {

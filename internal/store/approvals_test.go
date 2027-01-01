@@ -39,7 +39,7 @@ func TestApprovalsExpire(t *testing.T) {
 	args := []byte(`{"amount":20}`)
 	claim := func(ttl time.Duration, want string) int64 {
 		t.Helper()
-		id, status, err := s.ClaimApproval(ctx, a.ID, srv.ID, refund, args, ttl)
+		id, status, _, err := s.ClaimApproval(ctx, a.ID, srv.ID, refund, args, ttl)
 		must(t, err)
 		if status != want {
 			t.Fatalf("status = %s, want %s", status, want)
@@ -73,7 +73,7 @@ func TestApprovalArgumentsAreSealed(t *testing.T) {
 	s := open(t, path, keyA)
 	a, srv, refund := approvalFixture(t, s)
 	args := []byte(`{"to":"ada@example.com"}`)
-	id, _, err := s.ClaimApproval(ctx, a.ID, srv.ID, refund, args, time.Hour)
+	id, _, _, err := s.ClaimApproval(ctx, a.ID, srv.ID, refund, args, time.Hour)
 	must(t, err)
 	for _, suffix := range []string{"", "-wal"} {
 		if raw, _ := os.ReadFile(path + suffix); bytes.Contains(raw, []byte("ada@example.com")) {
@@ -90,7 +90,7 @@ func TestApprovalArgumentsAreSealed(t *testing.T) {
 		t.Fatalf("approvals = %+v", list)
 	}
 	decide(t, s, id, time.Hour)
-	if _, status, err := s.ClaimApproval(ctx, a.ID, srv.ID, refund, args, time.Hour); err != nil || status != ApprovalPending {
+	if _, status, _, err := s.ClaimApproval(ctx, a.ID, srv.ID, refund, args, time.Hour); err != nil || status != ApprovalPending {
 		t.Fatalf("claim = %s, %v", status, err)
 	}
 }

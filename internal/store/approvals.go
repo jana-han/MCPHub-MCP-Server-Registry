@@ -74,8 +74,9 @@ func (s *Store) SetGuarded(ctx context.Context, serverID int64, tool string, gua
 
 // ClaimApproval looks for a decision on exactly this call and returns its ID and
 // state. ApprovalApproved means the approval has now been used up and the call
-// may run once. A call not seen before is queued as pending for ttl.
-func (s *Store) ClaimApproval(ctx context.Context, agentID, serverID int64, t Tool, args []byte, ttl time.Duration) (id int64, status string, err error) {
+// may run once. A call not seen before is queued as pending for ttl, and isNew
+// is true.
+func (s *Store) ClaimApproval(ctx context.Context, agentID, serverID int64, t Tool, args []byte, ttl time.Duration) (id int64, status string, isNew bool, err error) {
 	aad := approvalAAD(agentID, serverID, t.Name, t.Hash)
 	err = s.tx(ctx, func(tx *sql.Tx) error {
 		now := time.Now()
@@ -117,11 +118,11 @@ func (s *Store) ClaimApproval(ctx context.Context, agentID, serverID int64, t To
 		if err != nil {
 			return err
 		}
-		status = ApprovalPending
+		status, isNew = ApprovalPending, true
 		id, err = res.LastInsertId()
 		return err
 	})
-	return id, status, err
+	return id, status, isNew && err == nil, err
 }
 
 // ReturnApproval gives back an approval whose call certainly did not run.
