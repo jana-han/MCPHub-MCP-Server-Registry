@@ -53,7 +53,22 @@ func Open(path, secretKey string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("open %s: %w", path, err)
 	}
+	if err := addColumn(db, "approvals", "decided_by", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("upgrade %s: %w", path, err)
+	}
 	return &Store{db: db, sealer: sealer}, nil
+}
+
+// addColumn upgrades a table made by an older version. New tables need nothing:
+// the schema creates whatever is missing.
+func addColumn(db *sql.DB, table, column, definition string) error {
+	var exists bool
+	if err := db.QueryRow(`SELECT EXISTS (SELECT 1 FROM pragma_table_info(?) WHERE name=?)`, table, column).Scan(&exists); err != nil || exists {
+		return err
+	}
+	_, err := db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + column + ` ` + definition)
+	return err
 }
 
 func (s *Store) Close() error { return s.db.Close() }

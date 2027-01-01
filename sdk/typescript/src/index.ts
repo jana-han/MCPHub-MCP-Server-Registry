@@ -67,6 +67,8 @@ export interface Approval {
   arguments: string;
   /** "approved" lets the agent make the call once; it is then "used". */
   status: "pending" | "approved" | "rejected" | "used";
+  /** The admin who decided. */
+  decidedBy?: string;
   createdAt: string;
   expiresAt: string;
 }
@@ -80,6 +82,24 @@ export interface Call {
   status: CallStatus;
   latencyMs: number;
   error?: string;
+}
+
+/** Each role includes the ones before it. */
+export type Role = "viewer" | "approver" | "admin";
+
+export interface Admin {
+  name: string;
+  role: Role;
+  createdAt: string;
+}
+
+/** One thing an admin did. */
+export interface Change {
+  id: number;
+  at: string;
+  admin: string;
+  action: string;
+  target: string;
 }
 
 export interface Stats {
@@ -181,6 +201,25 @@ export class McpHubAdmin {
   /** Replace what an agent may call on a server: ["*"] for all, [] for none. */
   setGrants(agent: string, server: string, tools: string[]): Promise<Agent> {
     return this.#request("PUT", path`agents/${agent}/grants/${server}`, { tools });
+  }
+
+  /** Who this token belongs to. */
+  me(): Promise<Admin> {
+    return this.#request("GET", "me");
+  }
+  admins(): Promise<Admin[]> {
+    return this.#request("GET", "admins");
+  }
+  /** The token is returned once and cannot be read again. */
+  createAdmin(input: { name: string; role: Role }): Promise<{ name: string; role: Role; token: string }> {
+    return this.#request("POST", "admins", input);
+  }
+  deleteAdmin(name: string): Promise<void> {
+    return this.#request("DELETE", path`admins/${name}`);
+  }
+  /** What admins did, newest first. Pass the last id as `before` for the next page. */
+  changes(filter: { limit?: number; before?: number } = {}): Promise<Change[]> {
+    return this.#request("GET", `changes${search(filter)}`);
   }
 
   /** The call log, newest first. Pass the last id as `before` for the next page. */

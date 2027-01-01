@@ -79,3 +79,21 @@ CREATE TABLE IF NOT EXISTS approvals (
   expires_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS approvals_agent ON approvals(agent_id, status);
+
+-- People. The token in MCPHUB_ADMIN_TOKEN is not here: it is always "root".
+CREATE TABLE IF NOT EXISTS admins (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  name       TEXT NOT NULL UNIQUE,
+  role       TEXT NOT NULL,
+  token_hash BLOB NOT NULL UNIQUE,           -- SHA-256 of the token
+  created_at INTEGER NOT NULL
+);
+
+-- What admins changed. Names, not foreign keys, as in calls. Never pruned.
+CREATE TABLE IF NOT EXISTS audit (
+  id     INTEGER PRIMARY KEY AUTOINCREMENT,
+  at     INTEGER NOT NULL,
+  admin  TEXT NOT NULL,
+  action TEXT NOT NULL,
+  target TEXT NOT NULL
+);

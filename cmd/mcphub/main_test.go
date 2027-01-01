@@ -50,9 +50,14 @@ func newHub(t *testing.T) *hub {
 // do calls the admin API and fails the test unless it answers with want.
 func (h *hub) do(method, path string, body, out any, want int) string {
 	h.t.Helper()
+	return h.as(adminToken, method, path, body, out, want)
+}
+
+func (h *hub) as(token, method, path string, body, out any, want int) string {
+	h.t.Helper()
 	b, _ := json.Marshal(body)
 	req, _ := http.NewRequest(method, h.url+path, bytes.NewReader(b))
-	req.Header.Set("Authorization", "Bearer "+adminToken)
+	req.Header.Set("Authorization", "Bearer "+token)
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
 		h.t.Fatal(err)
@@ -842,5 +847,96 @@ func TestApprovalLimits(t *testing.T) {
 	h.do("PATCH", "/api/servers/crm/tools/write", m{"requiresApproval": false}, nil, 204)
 	if text, _ := callWith(t, s, "crm__write", `{"i":0}`); text != "ran write" || f.runs.Load() != 1 || len(h.approvals()) != 0 {
 		t.Fatalf("after unmarking, call = %q", text)
+	}
+}
+
+func (h *hub) admin(name, role string) (token string) {
+	h.t.Helper()
+	var out struct{ Token string }
+	h.do("POST", "/api/admins", m{"name": name, "role": role}, &out, 200)
+	return out.Token
+}
+
+// Every route, with the least role that may use it. A new route must be added.
+func TestRoles(t *testing.T) {
+	h, _, s := guarded(t)
+	mustWait(t, s, `{}`)
+	tokens := map[string]string{}
+	for _, role := range []string{"viewer", "approver", "admin"} {
+		tokens[role] = h.admin(role, role)
+	}
+	rank := map[string]int{"viewer": 0, "approver": 1, "admin": 2}
+	for route, least := range map[string]string{
+		"GET /api/me": "viewer", "GET /api/stats": "viewer", "GET /api/servers": "viewer", "GET /api/servers/crm": "viewer",
+		"GET /api/tools": "viewer", "GET /api/agents": "viewer", "GET /api/agents/a": "viewer", "GET /api/calls": "viewer",
+		"GET /api/approvals": "approver", "POST /api/approvals/999/approve": "approver", "POST /api/approvals/999/reject": "approver",
+		"POST /api/servers": "admin", "PATCH /api/servers/x": "admin", "DELETE /api/servers/x": "admin", "POST /api/servers/x/sync": "admin",
+		"POST /api/servers/x/tools/y/approve": "admin", "PATCH /api/servers/x/tools/y": "admin",
+		"POST /api/agents": "admin", "DELETE /api/agents/x": "admin", "POST /api/agents/x/rotate-key": "admin", "PUT /api/agents/x/grants/y": "admin",
+		"GET /api/admins": "admin", "POST /api/admins": "admin", "DELETE /api/admins/x": "admin", "GET /api/changes": "admin",
+	} {
+		method, path, _ := strings.Cut(route, " ")
+		for role, token := range tokens {
+			req, _ := http.NewRequest(method, h.url+path, strings.NewReader(`{"typo":1}`))
+			req.Header.Set("Authorization", "Bearer "+token)
+			res, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res.Body.Close()
+			if allowed := res.StatusCode != http.StatusForbidden; allowed != (rank[role] >= rank[least]) {
+				t.Errorf("%s as %s = %d, want it to need %s", route, role, res.StatusCode, least)
+			}
+		}
+	}
+}
+
+func TestChangesAreLoggedWithWhoMadeThem(t *testing.T) {
+	h, f, s := guarded(t)
+	approver := h.admin("ada", "approver")
+	h.do("POST", "/api/admins", m{"name": "ada", "role": "admin"}, nil, 409)
+	h.do("POST", "/api/admins", m{"name": "Root", "role": "admin"}, nil, 400)
+	h.do("POST", "/api/admins", m{"name": "x", "role": "owner"}, nil, 400)
+
+	mustWait(t, s, `{"card":"secret-argument"}`)
+	var me store.Admin
+	h.as(approver, "GET", "/api/me", nil, &me, 200)
+	if me.Name != "ada" || me.Role != store.RoleApprover {
+		t.Fatalf("me = %+v", me)
+	}
+	h.as(approver, "POST", fmt.Sprintf("/api/approvals/%d/approve", h.approvals()[0].ID), nil, nil, 204)
+	if got := h.approvals()[0].DecidedBy; got != "ada" {
+		t.Fatalf("decided by %q", got)
+	}
+	h.do("PATCH", "/api/servers/crm", m{"description": "x", "url": f.url, "auth": m{"header": "X-Api-Key", "value": "s3cret-value"}}, nil, 200)
+	h.do("PATCH", "/api/servers/none", m{"description": "x"}, nil, 404) // failures change nothing
+	h.do("DELETE", "/api/admins/ada", nil, nil, 204)
+	h.as(approver, "GET", "/api/me", nil, nil, 401)
+
+	var log []store.Change
+	raw := h.do("GET", "/api/changes", nil, &log, 200)
+	got := []string{}
+	for _, c := range log {
+		got = append(got, c.Admin+" | "+c.Action+" | "+c.Target)
+	}
+	want := []string{
+		"root | delete admin | ada",
+		"root | change server | crm: description, url, auth",
+		"ada | approve call | request 1: a calling crm__write",
+		"root | create admin | ada: approver",
+		"root | require approval | crm__write: true",
+		"root | set grants | a on crm: *",
+		"root | create agent | a",
+		"root | register server | crm",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("log:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if strings.Contains(raw, "s3cret-value") || strings.Contains(raw, "secret-argument") || strings.Contains(raw, approver) {
+		t.Fatal("the log holds a secret")
+	}
+	h.do("GET", "/api/changes?limit=2&before="+fmt.Sprint(log[1].ID), nil, &log, 200)
+	if len(log) != 2 || log[0].Action != "approve call" {
+		t.Fatalf("second page = %+v", log)
 	}
 }

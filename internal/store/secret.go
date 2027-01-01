@@ -49,12 +49,12 @@ func (s *sealer) open(owner string, sealed []byte) (string, error) {
 	return string(plain), nil
 }
 
-// newAPIKey returns a random agent key and the hash to store. The key has 256
-// bits of entropy, so a plain fast hash is enough.
-func newAPIKey() (key string, hash []byte) {
+// newToken returns a random key with a prefix that tells what kind it is, and
+// the hash to store. It has 256 bits of entropy, so a plain fast hash is enough.
+func newToken(prefix string) (key string, hash []byte) {
 	b := make([]byte, 32)
 	rand.Read(b)
-	key = "mcph_" + base64.RawURLEncoding.EncodeToString(b)
+	key = prefix + base64.RawURLEncoding.EncodeToString(b)
 	return key, hashKey(key)
 }
 

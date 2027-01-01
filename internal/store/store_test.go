@@ -221,3 +221,19 @@ func TestCallLogPagingPruningAndStats(t *testing.T) {
 		t.Fatalf("%d calls after pruning, want 103", len(left))
 	}
 }
+
+func TestDatabaseFromAnOlderVersionIsUpgraded(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.db")
+	s := open(t, path, keyA)
+	_, err := s.db.Exec(`ALTER TABLE approvals DROP COLUMN decided_by; DROP TABLE admins; DROP TABLE audit`) // as in 0.2.0
+	must(t, err)
+	s.Close()
+	s = open(t, path, keyA)
+	a, srv, refund := approvalFixture(t, s)
+	id, _, err := s.ClaimApproval(ctx, a.ID, srv.ID, refund, []byte(`{}`), time.Hour)
+	must(t, err)
+	decide(t, s, id, time.Hour)
+	_, err = s.CreateAdmin(ctx, "ada", RoleViewer)
+	must(t, err)
+	must(t, s.LogChange(ctx, "ada", "x", "y"))
+}

@@ -76,8 +76,8 @@ async function callTool(key, name, args) {
   return res.text();
 }
 
-async function signIn() {
-  await page.getByLabel("Admin token").fill(token);
+async function signIn(as = token) {
+  await page.getByLabel("Admin token").fill(as);
   await page.getByRole("button", { name: "Sign in" }).click();
   await page.getByRole("heading", { name: "Servers" }).waitFor();
 }
@@ -154,6 +154,30 @@ test("approve one call and reject another", async () => {
   assert.match(await callTool(apiKey, "till__refund_order", '{"orderId":"B","amount":1}'), /rejected/);
   await page.getByRole("button", { name: "Refresh" }).click();
   await row.getByText("used", { exact: true }).waitFor();
+});
+
+test("an approver is offered only what they may do", async () => {
+  await signIn();
+  await page.getByRole("link", { name: "Admins" }).click();
+  await page.getByLabel("Name").fill("ada");
+  await page.getByLabel("Role").selectOption("approver");
+  await page.getByRole("button", { name: "Create admin" }).click();
+  const key = await page.getByText(/^mcpha_/).textContent();
+  await page.getByText("ada: approver").waitFor(); // in the change log
+  await page.getByRole("button", { name: "Sign out" }).click();
+
+  await signIn(key);
+  await page.getByRole("link", { name: "Approvals" }).waitFor();
+  assert.equal(await page.getByRole("link", { name: "Admins" }).count(), 0);
+  assert.equal(await page.getByText("Register a server").count(), 0);
+  for (const name of ["Tools", "Agents"]) {
+    await page.getByRole("link", { name }).click();
+    await page.getByRole("heading", { name }).waitFor();
+    assert.equal(await page.locator("main button:not(.primary)").count(), 0, `${name} offers a change`);
+    assert.equal(await page.getByRole("button", { name: "Create agent" }).count(), 0);
+  }
+  await page.goto(`${hub}/#admins`); // typed by hand: sent to a page they may see
+  await page.getByRole("heading", { name: "Servers" }).waitFor();
 });
 
 test("signing out forgets the token", async () => {

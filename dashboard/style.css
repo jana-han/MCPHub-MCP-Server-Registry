@@ -47,3 +47,4 @@ details form { margin-top: 12px; }
 .empty { padding: 28px 16px; color: var(--dim); text-align: center; margin: 0; }
 .key { padding: 12px 16px; margin: 0 0 16px; border: 1px solid var(--warn); border-radius: 6px; overflow-wrap: anywhere; }
 #notice { position: fixed; bottom: 16px; left: 16px; right: 16px; max-width: 640px; margin: auto; padding: 10px 16px; border-radius: 6px; background: var(--bad); color: var(--bg); }
+h2.later { margin-top: 32px; }

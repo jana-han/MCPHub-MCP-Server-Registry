@@ -48,7 +48,7 @@ func scanAgent(row interface{ Scan(...any) error }) (Agent, error) {
 
 // CreateAgent returns the agent's API key, which cannot be read again.
 func (s *Store) CreateAgent(ctx context.Context, name string, ratePerMinute int) (string, error) {
-	key, hash := newAPIKey()
+	key, hash := newToken("mcph_")
 	return key, mustAffect(s.db.ExecContext(ctx,
 		`INSERT INTO agents (name, key_hash, rate_per_minute, created_at) VALUES (?,?,?,?)`,
 		name, hash, ratePerMinute, nowMS()))
@@ -56,7 +56,7 @@ func (s *Store) CreateAgent(ctx context.Context, name string, ratePerMinute int)
 
 // RotateKey replaces the agent's API key; the old one stops working at once.
 func (s *Store) RotateKey(ctx context.Context, id int64) (string, error) {
-	key, hash := newAPIKey()
+	key, hash := newToken("mcph_")
 	return key, mustAffect(s.db.ExecContext(ctx, `UPDATE agents SET key_hash=? WHERE id=?`, hash, id))
 }
 

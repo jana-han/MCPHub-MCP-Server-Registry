@@ -37,6 +37,7 @@ type Approval struct {
 	// Empty when it cannot be decrypted; such a call can never run.
 	Arguments string    `json:"arguments"`
 	Status    string    `json:"status"`
+	DecidedBy string    `json:"decidedBy,omitempty"`
 	CreatedAt time.Time `json:"createdAt"`
 	ExpiresAt time.Time `json:"expiresAt"`
 }
@@ -130,25 +131,29 @@ func (s *Store) ReturnApproval(ctx context.Context, id int64) error {
 }
 
 // Decide approves or rejects a call; the agent then has ttl to act on it. An
-// approval can still be rejected until it is used.
-func (s *Store) Decide(ctx context.Context, id int64, approve bool, ttl time.Duration) error {
+// approval can still be rejected until it is used. label describes the call, for
+// the change log: the request itself is deleted once it expires.
+func (s *Store) Decide(ctx context.Context, id int64, approve bool, by string, ttl time.Duration) (label string, err error) {
 	status, from := ApprovalRejected, `('pending','approved')`
 	if approve {
 		status, from = ApprovalApproved, `('pending')`
 	}
 	now := time.Now()
-	err := mustAffect(s.db.ExecContext(ctx, `UPDATE approvals SET status=?, expires_at=?
-		WHERE id=? AND expires_at>? AND status IN `+from, status, now.Add(ttl).UnixMilli(), id, now.UnixMilli()))
-	if errors.Is(err, ErrNotFound) {
-		return ErrDecided
+	err = s.db.QueryRowContext(ctx, `UPDATE approvals SET status=?, decided_by=?, expires_at=?
+		WHERE id=? AND expires_at>? AND status IN `+from+`
+		RETURNING 'request '||id||': '||(SELECT name FROM agents WHERE id=agent_id)||' calling '||
+			(SELECT slug FROM servers WHERE id=server_id)||'__'||tool`,
+		status, by, now.Add(ttl).UnixMilli(), id, now.UnixMilli()).Scan(&label)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrDecided
 	}
-	return err
+	return label, err
 }
 
 // Approvals lists calls that have not expired: those waiting, oldest first, then
 // the decided ones, newest first.
 func (s *Store) Approvals(ctx context.Context) ([]Approval, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT p.id, a.name, s.slug, p.tool, p.status, p.created_at, p.expires_at,
+	rows, err := s.db.QueryContext(ctx, `SELECT p.id, a.name, s.slug, p.tool, p.status, p.decided_by, p.created_at, p.expires_at,
 			p.agent_id, p.server_id, p.tool_hash, p.arguments
 		FROM approvals p JOIN agents a ON a.id = p.agent_id JOIN servers s ON s.id = p.server_id
 		WHERE p.expires_at > ?
@@ -161,7 +166,7 @@ func (s *Store) Approvals(ctx context.Context) ([]Approval, error) {
 			hash              string
 			sealed            []byte
 		)
-		if err := r.Scan(&p.ID, &p.Agent, &p.Server, &p.Tool, &p.Status, &created, &expires,
+		if err := r.Scan(&p.ID, &p.Agent, &p.Server, &p.Tool, &p.Status, &p.DecidedBy, &created, &expires,
 			&agentID, &serverID, &hash, &sealed); err != nil {
 			return p, err
 		}

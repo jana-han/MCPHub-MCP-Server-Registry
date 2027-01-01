@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -23,6 +24,15 @@ func approvalFixture(t *testing.T, s *Store) (Agent, Server, Tool) {
 	return a, srv, tools[0]
 }
 
+func decide(t *testing.T, s *Store, id int64, ttl time.Duration) {
+	t.Helper()
+	label, err := s.Decide(ctx, id, true, "ada", ttl)
+	must(t, err)
+	if want := fmt.Sprintf("request %d: a calling crm__refund", id); label != want {
+		t.Fatalf("label = %q, want %q", label, want)
+	}
+}
+
 func TestApprovalsExpire(t *testing.T) {
 	s := newStore(t)
 	a, srv, refund := approvalFixture(t, s)
@@ -41,12 +51,12 @@ func TestApprovalsExpire(t *testing.T) {
 	// A request nobody answered cannot be approved late.
 	id := claim(blink, ApprovalPending)
 	time.Sleep(2 * blink)
-	if err := s.Decide(ctx, id, true, time.Hour); !errors.Is(err, ErrDecided) {
+	if _, err := s.Decide(ctx, id, true, "ada", time.Hour); !errors.Is(err, ErrDecided) {
 		t.Fatalf("late approval = %v", err)
 	}
 	// An approval nobody used runs out.
 	id = claim(time.Hour, ApprovalPending)
-	must(t, s.Decide(ctx, id, true, blink))
+	decide(t, s, id, blink)
 	time.Sleep(2 * blink)
 	claim(time.Hour, ApprovalPending)
 
@@ -79,7 +89,7 @@ func TestApprovalArgumentsAreSealed(t *testing.T) {
 	if len(list) != 1 || list[0].Arguments != "" {
 		t.Fatalf("approvals = %+v", list)
 	}
-	must(t, s.Decide(ctx, id, true, time.Hour))
+	decide(t, s, id, time.Hour)
 	if _, status, err := s.ClaimApproval(ctx, a.ID, srv.ID, refund, args, time.Hour); err != nil || status != ApprovalPending {
 		t.Fatalf("claim = %s, %v", status, err)
 	}
