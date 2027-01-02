@@ -19,6 +19,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"golang.org/x/time/rate"
 
+	"github.com/jana-han/MCPHub-MCP-Server-Registry/internal/notify"
 	"github.com/jana-han/MCPHub-MCP-Server-Registry/internal/store"
 	"github.com/jana-han/MCPHub-MCP-Server-Registry/internal/upstream"
 	"github.com/jana-han/MCPHub-MCP-Server-Registry/internal/version"
@@ -29,6 +30,7 @@ type Gateway struct {
 	pool        *upstream.Pool
 	callTimeout time.Duration
 	approvalTTL time.Duration
+	notifier    *notify.Notifier
 	schemas     *mcp.SchemaCache
 
 	mu       sync.Mutex
@@ -40,8 +42,8 @@ type agentKey struct{}
 // Handler serves MCP over streamable HTTP. It is stateless: the agent's key and
 // grants are read again on every request, so a revocation applies to the next
 // one and any replica could answer it.
-func Handler(st *store.Store, pool *upstream.Pool, callTimeout, approvalTTL time.Duration) http.Handler {
-	g := &Gateway{store: st, pool: pool, callTimeout: callTimeout, approvalTTL: approvalTTL, schemas: mcp.NewSchemaCache(),
+func Handler(st *store.Store, pool *upstream.Pool, callTimeout, approvalTTL time.Duration, notifier *notify.Notifier) http.Handler {
+	g := &Gateway{store: st, pool: pool, callTimeout: callTimeout, approvalTTL: approvalTTL, notifier: notifier, schemas: mcp.NewSchemaCache(),
 		limiters: map[int64]*rate.Limiter{}}
 	h := mcp.NewStreamableHTTPHandler(g.serverFor, &mcp.StreamableHTTPOptions{
 		Stateless: true,
@@ -218,7 +220,7 @@ func (g *Gateway) approve(ctx context.Context, agent store.Agent, srv store.Serv
 		entry.Error = "arguments too long to review"
 		return nil, 0, failure("This tool needs a person's approval, and arguments over %d KB are too long to review. The tool did not run.", maxReviewable>>10)
 	}
-	id, status, err := g.store.ClaimApproval(ctx, agent.ID, srv.ID, t, args, g.approvalTTL)
+	id, status, isNew, err := g.store.ClaimApproval(ctx, agent.ID, srv.ID, t, args, g.approvalTTL)
 	switch {
 	case errors.Is(err, store.ErrTooManyPending):
 		entry.Error = err.Error()
@@ -233,6 +235,10 @@ func (g *Gateway) approve(ctx context.Context, agent store.Agent, srv store.Serv
 	case status == store.ApprovalRejected:
 		entry.Status = store.CallRejected
 		return nil, 0, failure("A person rejected this call (request %d). The tool did not run. Do not try to get the same result another way.", id)
+	}
+	if isNew {
+		g.notifier.Send(notify.Message{Event: notify.ApprovalRequested, Server: t.Server, Tool: t.Name, Agent: agent.Name, ApprovalID: id,
+			Text: fmt.Sprintf("%s wants to call %s and needs a person's approval (request %d).", agent.Name, upstream.ToolName(t.Server, t.Name), id)})
 	}
 	return nil, 0, failure("This call needs a person's approval and is waiting for it (request %d). The tool has not run. "+
 		"Once it is approved, repeat the call with exactly the same arguments to run it.", id)

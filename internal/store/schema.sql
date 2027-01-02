@@ -79,3 +79,28 @@ CREATE TABLE IF NOT EXISTS approvals (
   expires_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS approvals_agent ON approvals(agent_id, status);
+
+-- People. The token in MCPHUB_ADMIN_TOKEN is not here: it is always "root".
+CREATE TABLE IF NOT EXISTS admins (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  name       TEXT NOT NULL UNIQUE,
+  role       TEXT NOT NULL,
+  token_hash BLOB NOT NULL UNIQUE,           -- SHA-256 of the token
+  created_at INTEGER NOT NULL
+);
+
+-- What admins changed. Names, not foreign keys, as in calls. Never pruned.
+CREATE TABLE IF NOT EXISTS audit (
+  id     INTEGER PRIMARY KEY AUTOINCREMENT,
+  at     INTEGER NOT NULL,
+  admin  TEXT NOT NULL,
+  action TEXT NOT NULL,
+  target TEXT NOT NULL
+);
+
+-- A server the hub has signed in to with OAuth. One sign-in serves all agents.
+CREATE TABLE IF NOT EXISTS oauth (
+  server_id    INTEGER PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE,
+  grant_data   BLOB NOT NULL,                -- AES-256-GCM sealed JSON: client and tokens
+  connected_at INTEGER NOT NULL              -- also tells one sign-in from the next
+);

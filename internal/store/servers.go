@@ -25,6 +25,10 @@ type Server struct {
 	// never serialised.
 	AuthHeader string `json:"authHeader,omitempty"`
 	Enabled    bool   `json:"enabled"`
+	// OAuth means the hub is signed in to the server.
+	OAuth bool `json:"oauth"`
+	// ConnectedAt identifies that sign-in; 0 when there is none.
+	ConnectedAt int64 `json:"-"`
 
 	Health        string     `json:"health"`
 	LastError     string     `json:"lastError,omitempty"`
@@ -44,7 +48,7 @@ const serverCols = `s.id, s.slug, s.name, s.description, s.url, s.tags, s.auth_h
 	CASE s.checks_total WHEN 0 THEN 0.0 ELSE 1.0 * s.checks_ok / s.checks_total END,
 	(SELECT count(*) FROM tools t WHERE t.server_id = s.id),
 	(SELECT count(*) FROM tools t WHERE t.server_id = s.id AND t.approved_hash IS NOT t.hash),
-	s.created_at`
+	s.created_at, coalesce((SELECT o.connected_at FROM oauth o WHERE o.server_id = s.id), 0)`
 
 func scanServer(row interface{ Scan(...any) error }) (Server, error) {
 	var (
@@ -55,7 +59,7 @@ func scanServer(row interface{ Scan(...any) error }) (Server, error) {
 	)
 	err := row.Scan(&s.ID, &s.Slug, &s.Name, &s.Description, &s.URL, &tags, &s.AuthHeader, &s.sealedAuth,
 		&s.Enabled, &s.Health, &s.LastError, &checked, &s.LatencyMS, &s.Availability,
-		&s.ToolCount, &s.ReviewCount, &created)
+		&s.ToolCount, &s.ReviewCount, &created, &s.ConnectedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return s, ErrNotFound
 	}
@@ -67,6 +71,7 @@ func scanServer(row interface{ Scan(...any) error }) (Server, error) {
 		s.LastCheckedAt = &t
 	}
 	s.CreatedAt = time.UnixMilli(created).UTC()
+	s.OAuth = s.ConnectedAt != 0
 	return s, json.Unmarshal([]byte(tags), &s.Tags)
 }
 
@@ -82,7 +87,8 @@ func (s *Store) CreateServer(ctx context.Context, srv Server, authValue string) 
 }
 
 // UpdateServer saves the editable fields of srv. A nil authValue keeps the
-// stored credential.
+// stored credential. An OAuth sign-in ends if the URL changes or a credential
+// takes its place.
 func (s *Store) UpdateServer(ctx context.Context, srv Server, authValue *string) error {
 	sealed := srv.sealedAuth
 	if authValue != nil {
@@ -91,9 +97,15 @@ func (s *Store) UpdateServer(ctx context.Context, srv Server, authValue *string)
 			sealed = s.sealer.seal(srv.Slug, *authValue)
 		}
 	}
-	return mustAffect(s.db.ExecContext(ctx, `UPDATE servers SET
-		name=?, description=?, url=?, tags=?, auth_header=?, auth_value=?, enabled=? WHERE id=?`,
-		srv.Name, srv.Description, srv.URL, toJSON(srv.Tags), srv.AuthHeader, sealed, srv.Enabled, srv.ID))
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM oauth WHERE server_id=?1
+			AND (?2<>'' OR ?3<>(SELECT url FROM servers WHERE id=?1))`, srv.ID, srv.AuthHeader, srv.URL); err != nil {
+			return err
+		}
+		return mustAffect(tx.ExecContext(ctx, `UPDATE servers SET
+			name=?, description=?, url=?, tags=?, auth_header=?, auth_value=?, enabled=? WHERE id=?`,
+			srv.Name, srv.Description, srv.URL, toJSON(srv.Tags), srv.AuthHeader, sealed, srv.Enabled, srv.ID))
+	})
 }
 
 func (s *Store) DeleteServer(ctx context.Context, id int64) error {

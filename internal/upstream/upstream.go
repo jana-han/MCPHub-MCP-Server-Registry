@@ -16,6 +16,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/jana-han/MCPHub-MCP-Server-Registry/internal/notify"
 	"github.com/jana-han/MCPHub-MCP-Server-Registry/internal/store"
 	"github.com/jana-han/MCPHub-MCP-Server-Registry/internal/version"
 )
@@ -30,12 +31,15 @@ const (
 // Pool keeps one session per agent and server. Sessions are never shared
 // between agents, because a server may keep state in them.
 type Pool struct {
-	store  *store.Store
-	client *mcp.Client
-	base   http.RoundTripper
+	store    *store.Store
+	notifier *notify.Notifier
+	client   *mcp.Client
+	base     http.RoundTripper
 
 	mu       sync.Mutex
 	sessions map[key]*entry
+
+	oauth oauthState
 }
 
 type key struct{ agentID, serverID int64 }
@@ -49,13 +53,17 @@ type entry struct {
 
 // target is everything that identifies a connection. A session made for an
 // older target is not reused.
-type target struct{ url, header, value string }
+type target struct {
+	url, header, value string
+	connectedAt        int64 // the OAuth sign-in; its tokens change, the session stays
+}
 
-func NewPool(st *store.Store) *Pool {
+func NewPool(st *store.Store, notifier *notify.Notifier) *Pool {
 	base := http.DefaultTransport.(*http.Transport).Clone()
 	base.MaxIdleConnsPerHost = 32
 	return &Pool{
-		store: st,
+		store:    st,
+		notifier: notifier,
 		client: mcp.NewClient(&mcp.Implementation{Name: "mcphub", Version: version.String()}, &mcp.ClientOptions{
 			// The hub has no user to ask and no model to sample from.
 			Capabilities:   &mcp.ClientCapabilities{},
@@ -63,19 +71,20 @@ func NewPool(st *store.Store) *Pool {
 		}),
 		base:     base,
 		sessions: map[key]*entry{},
+		oauth:    oauthState{pending: map[string]*signIn{}},
 	}
 }
 
 func (p *Pool) target(srv store.Server) (target, error) {
 	header, value, err := p.store.Credential(srv)
-	return target{srv.URL, header, value}, err
+	return target{srv.URL, header, value, srv.ConnectedAt}, err
 }
 
-func (p *Pool) connect(ctx context.Context, t target) (*mcp.ClientSession, error) {
+func (p *Pool) connect(ctx context.Context, srv store.Server, t target) (*mcp.ClientSession, error) {
 	return p.client.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint: t.url,
 		HTTPClient: &http.Client{
-			Transport: &authTransport{base: p.base, header: t.header, value: t.value},
+			Transport: &authTransport{pool: p, srv: srv, header: t.header, value: t.value},
 			// Never follow redirects: that would hand the credential to
 			// whatever host the server names.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -85,16 +94,28 @@ func (p *Pool) connect(ctx context.Context, t target) (*mcp.ClientSession, error
 }
 
 type authTransport struct {
-	base          http.RoundTripper
+	pool          *Pool
+	srv           store.Server
 	header, value string
 }
 
 func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if t.header != "" {
-		req = req.Clone(req.Context())
-		req.Header.Set(t.header, t.value)
+	header, value, token := t.header, t.value, ""
+	if t.srv.OAuth {
+		var err error
+		if token, err = t.pool.accessToken(req.Context(), t.srv); err != nil {
+			return nil, err
+		}
+		header, value = "Authorization", "Bearer "+token
 	}
-	res, err := t.base.RoundTrip(req)
+	if header != "" {
+		req = req.Clone(req.Context())
+		req.Header.Set(header, value)
+	}
+	res, err := t.pool.base.RoundTrip(req)
+	if err == nil && token != "" && res.StatusCode == http.StatusUnauthorized {
+		t.pool.rejected(context.WithoutCancel(req.Context()), t.srv, token)
+	}
 	// The SDK bounds event streams itself.
 	if err == nil && strings.HasPrefix(res.Header.Get("Content-Type"), "application/json") {
 		res.Body = http.MaxBytesReader(nil, res.Body, maxJSONBytes)
@@ -107,6 +128,13 @@ func (p *Pool) acquire(ctx context.Context, k key, srv store.Server) (*entry, er
 	if err != nil {
 		return nil, err
 	}
+	if srv.OAuth {
+		// Before an open session is used, so that a failure here is known to
+		// have run nothing.
+		if _, err := p.accessToken(ctx, srv); err != nil {
+			return nil, err
+		}
+	}
 	p.mu.Lock()
 	if e := p.sessions[k]; e != nil && e.target == t {
 		e.inUse++
@@ -115,7 +143,7 @@ func (p *Pool) acquire(ctx context.Context, k key, srv store.Server) (*entry, er
 	}
 	p.mu.Unlock()
 
-	session, err := p.connect(ctx, t)
+	session, err := p.connect(ctx, srv, t)
 	if err != nil {
 		return nil, err
 	}
@@ -163,7 +191,14 @@ func (p *Pool) DropIdle() {
 	p.drop(func(_ key, e *entry) bool { return e.inUse == 0 && time.Since(e.lastUsed) > idleTimeout })
 }
 
-func (p *Pool) Close() { p.drop(func(key, *entry) bool { return true }) }
+func (p *Pool) Close() {
+	p.drop(func(key, *entry) bool { return true })
+	p.oauth.mu.Lock()
+	defer p.oauth.mu.Unlock()
+	for _, s := range p.oauth.pending {
+		s.cancel()
+	}
+}
 
 // Call runs one tool. It never repeats a call that may have reached the tool,
 // since that could repeat a refund or an email. The one retry is for a session
@@ -216,9 +251,20 @@ func (p *Pool) Sync(ctx context.Context, srv store.Server) (skipped []string, er
 		return nil, recErr
 	}
 	if err != nil {
+		if srv.Health == store.HealthHealthy {
+			p.notifier.Send(notify.Message{Event: notify.ServerUnhealthy, Server: srv.Slug,
+				Text: fmt.Sprintf("%s stopped answering. Agents cannot use its tools.", srv.Slug)})
+		}
 		return nil, err
 	}
-	return skipped, p.store.SyncTools(rec, srv.ID, tools)
+	if err := p.store.SyncTools(rec, srv.ID, tools); err != nil {
+		return skipped, err
+	}
+	if now, err := p.store.Server(rec, srv.Slug); err == nil && now.ReviewCount > srv.ReviewCount {
+		p.notifier.Send(notify.Message{Event: notify.ToolsToReview, Server: srv.Slug,
+			Text: fmt.Sprintf("%s has new or changed tools. They are blocked until an admin reviews them (%d waiting).", srv.Slug, now.ReviewCount)})
+	}
+	return skipped, nil
 }
 
 func (p *Pool) listTools(ctx context.Context, srv store.Server) (tools []store.Tool, skipped []string, err error) {
@@ -226,7 +272,7 @@ func (p *Pool) listTools(ctx context.Context, srv store.Server) (tools []store.T
 	if err != nil {
 		return nil, nil, err
 	}
-	session, err := p.connect(ctx, t)
+	session, err := p.connect(ctx, srv, t)
 	if err != nil {
 		return nil, nil, err
 	}

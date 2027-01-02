@@ -2,6 +2,7 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -19,9 +20,13 @@ import (
 
 	"golang.org/x/net/http/httpguts"
 
+	"github.com/jana-han/MCPHub-MCP-Server-Registry/internal/registry"
 	"github.com/jana-han/MCPHub-MCP-Server-Registry/internal/store"
 	"github.com/jana-han/MCPHub-MCP-Server-Registry/internal/upstream"
 )
+
+// root is the name shown for whoever holds MCPHUB_ADMIN_TOKEN.
+const root = "root"
 
 const (
 	defaultRate = 60
@@ -32,58 +37,114 @@ const (
 type api struct {
 	store       *store.Store
 	pool        *upstream.Pool
+	registry    *registry.Client
+	publicURL   string
 	approvalTTL time.Duration
 }
 
-// Handler serves /api/. Every route needs the admin token.
-func Handler(st *store.Store, pool *upstream.Pool, adminToken string, approvalTTL time.Duration) http.Handler {
-	a := &api{st, pool, approvalTTL}
+// request is who is calling, and what the change log should say they changed.
+type request struct {
+	admin  store.Admin
+	target string
+}
+
+type requestKey struct{}
+
+func from(r *http.Request) *request { return r.Context().Value(requestKey{}).(*request) }
+
+// CallbackPath is where OAuth providers send the admin back to.
+const CallbackPath = "/oauth/callback"
+
+// Handler serves /api/ and CallbackPath. Every /api/ route needs adminToken or the token of a named
+// admin whose role allows it.
+func Handler(st *store.Store, pool *upstream.Pool, reg *registry.Client, adminToken, publicURL string, approvalTTL time.Duration) http.Handler {
+	a := &api{st, pool, reg, publicURL, approvalTTL}
 	mux := http.NewServeMux()
-	handle := func(pattern string, fn func(*http.Request) (any, error)) {
+	// An action names a change for the log; reads have none.
+	handle := func(pattern string, role store.Role, action string, fn func(*http.Request) (any, error)) {
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+			req := from(r)
+			if !req.admin.Role.Includes(role) {
+				respond(w, r, nil, forbidden(role, req.admin.Role))
+				return
+			}
 			r.Body = http.MaxBytesReader(w, r.Body, maxBody)
 			v, err := fn(r)
+			if action != "" && err == nil {
+				if err := st.LogChange(context.WithoutCancel(r.Context()), req.admin.Name, action, req.target); err != nil {
+					slog.Error("log change", "admin", req.admin.Name, "action", action, "target", req.target, "err", err)
+				}
+			}
 			respond(w, r, v, err)
 		})
 	}
-	handle("GET /api/stats", func(r *http.Request) (any, error) { return a.store.Stats(r.Context()) })
-	handle("GET /api/servers", func(r *http.Request) (any, error) {
+	view := func(pattern string, fn func(*http.Request) (any, error)) { handle(pattern, store.RoleViewer, "", fn) }
+	change := func(pattern, action string, fn func(*http.Request) (any, error)) {
+		handle(pattern, store.RoleAdmin, action, fn)
+	}
+	view("GET /api/me", func(r *http.Request) (any, error) { return from(r).admin, nil })
+	view("GET /api/stats", func(r *http.Request) (any, error) { return a.store.Stats(r.Context()) })
+	view("GET /api/servers", func(r *http.Request) (any, error) {
 		return a.store.Servers(r.Context(), r.FormValue("q"))
 	})
-	handle("POST /api/servers", a.createServer)
-	handle("GET /api/servers/{server}", func(r *http.Request) (any, error) { return a.server(r) })
-	handle("PATCH /api/servers/{server}", a.updateServer)
-	handle("DELETE /api/servers/{server}", a.deleteServer)
-	handle("POST /api/servers/{server}/sync", a.syncServer)
-	handle("POST /api/servers/{server}/tools/{tool}/approve", a.approveTool)
-	handle("PATCH /api/servers/{server}/tools/{tool}", a.updateTool)
-	handle("GET /api/tools", func(r *http.Request) (any, error) {
+	change("POST /api/servers", "register server", a.createServer)
+	view("GET /api/servers/{server}", func(r *http.Request) (any, error) { return a.server(r) })
+	change("PATCH /api/servers/{server}", "change server", a.updateServer)
+	change("DELETE /api/servers/{server}", "delete server", a.deleteServer)
+	change("POST /api/servers/{server}/sync", "sync server", a.syncServer)
+	mux.HandleFunc("POST /api/servers/{server}/oauth", a.startSignIn)
+	change("DELETE /api/servers/{server}/oauth", "sign out of server", a.signOut)
+	change("POST /api/servers/{server}/tools/{tool}/approve", "approve tool definition", a.approveTool)
+	change("PATCH /api/servers/{server}/tools/{tool}", "require approval", a.updateTool)
+	view("GET /api/tools", func(r *http.Request) (any, error) {
 		return a.store.Tools(r.Context(), r.FormValue("server"), r.FormValue("q"))
 	})
-	handle("GET /api/agents", func(r *http.Request) (any, error) { return a.store.Agents(r.Context()) })
-	handle("POST /api/agents", a.createAgent)
-	handle("GET /api/agents/{agent}", func(r *http.Request) (any, error) { return a.agent(r) })
-	handle("DELETE /api/agents/{agent}", a.deleteAgent)
-	handle("POST /api/agents/{agent}/rotate-key", a.rotateKey)
-	handle("PUT /api/agents/{agent}/grants/{server}", a.setGrants)
-	handle("GET /api/approvals", func(r *http.Request) (any, error) { return a.store.Approvals(r.Context()) })
-	handle("POST /api/approvals/{id}/approve", func(r *http.Request) (any, error) { return nil, a.decide(r, true) })
-	handle("POST /api/approvals/{id}/reject", func(r *http.Request) (any, error) { return nil, a.decide(r, false) })
-	handle("GET /api/calls", a.calls)
+	handle("GET /api/registry", store.RoleAdmin, "", func(r *http.Request) (any, error) {
+		page, err := a.registry.Search(r.Context(), r.FormValue("q"), r.FormValue("cursor"))
+		if err != nil {
+			return nil, &apiError{http.StatusBadGateway, "could not search the registry: " + err.Error()}
+		}
+		return page, nil
+	})
+	view("GET /api/agents", func(r *http.Request) (any, error) { return a.store.Agents(r.Context()) })
+	change("POST /api/agents", "create agent", a.createAgent)
+	view("GET /api/agents/{agent}", func(r *http.Request) (any, error) { return a.agent(r) })
+	change("DELETE /api/agents/{agent}", "delete agent", a.deleteAgent)
+	change("POST /api/agents/{agent}/rotate-key", "replace agent key", a.rotateKey)
+	change("PUT /api/agents/{agent}/grants/{server}", "set grants", a.setGrants)
+	handle("GET /api/approvals", store.RoleApprover, "", func(r *http.Request) (any, error) { return a.store.Approvals(r.Context()) })
+	handle("POST /api/approvals/{id}/approve", store.RoleApprover, "approve call", func(r *http.Request) (any, error) { return nil, a.decide(r, true) })
+	handle("POST /api/approvals/{id}/reject", store.RoleApprover, "reject call", func(r *http.Request) (any, error) { return nil, a.decide(r, false) })
+	view("GET /api/calls", a.calls)
+	handle("GET /api/admins", store.RoleAdmin, "", func(r *http.Request) (any, error) { return a.store.Admins(r.Context()) })
+	change("POST /api/admins", "create admin", a.createAdmin)
+	change("DELETE /api/admins/{admin}", "delete admin", a.deleteAdmin)
+	handle("GET /api/changes", store.RoleAdmin, "", a.changes)
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		respond(w, r, nil, &apiError{http.StatusNotFound, "no such endpoint"})
 	})
 
 	want := sha256.Sum256([]byte(adminToken))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		scheme, token, _ := strings.Cut(r.Header.Get("Authorization"), " ")
-		got := sha256.Sum256([]byte(token))
-		if !strings.EqualFold(scheme, "Bearer") || subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
-			w.Header().Set("WWW-Authenticate", "Bearer")
-			respond(w, r, nil, &apiError{http.StatusUnauthorized, "missing or invalid admin token"})
+		if r.URL.Path == CallbackPath {
+			a.finishSignIn(w, r)
 			return
 		}
-		mux.ServeHTTP(w, r)
+		scheme, token, _ := strings.Cut(r.Header.Get("Authorization"), " ")
+		got := sha256.Sum256([]byte(token))
+		admin, err := store.Admin{Name: root, Role: store.RoleAdmin}, error(nil)
+		if subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
+			admin, err = st.AdminByToken(r.Context(), token)
+		}
+		if !strings.EqualFold(scheme, "Bearer") || errors.Is(err, store.ErrNotFound) {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			err = &apiError{http.StatusUnauthorized, "missing or invalid admin token"}
+		}
+		if err != nil {
+			respond(w, r, nil, err)
+			return
+		}
+		mux.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), requestKey{}, &request{admin: admin})))
 	})
 }
 
@@ -96,6 +157,10 @@ func (e *apiError) Error() string { return e.msg }
 
 func badRequest(format string, args ...any) error {
 	return &apiError{http.StatusBadRequest, fmt.Sprintf(format, args...)}
+}
+
+func forbidden(need, have store.Role) error {
+	return &apiError{http.StatusForbidden, fmt.Sprintf("this needs the %s role; yours is %s", need, have)}
 }
 
 func respond(w http.ResponseWriter, r *http.Request, v any, err error) {
@@ -135,10 +200,12 @@ func decode(r *http.Request, v any) error {
 }
 
 func (a *api) server(r *http.Request) (store.Server, error) {
+	from(r).target = r.PathValue("server")
 	return a.store.Server(r.Context(), r.PathValue("server"))
 }
 
 func (a *api) agent(r *http.Request) (store.Agent, error) {
+	from(r).target = r.PathValue("agent")
 	return a.store.Agent(r.Context(), r.PathValue("agent"))
 }
 
@@ -155,6 +222,25 @@ type serverInput struct {
 	Tags        *[]string  `json:"tags"`
 	Auth        *authInput `json:"auth"` // an empty header removes the credential
 	Enabled     *bool      `json:"enabled"`
+}
+
+// fields names what an update sets, for the change log. Values are left out, as
+// one of them is a credential.
+func (in serverInput) fields() []string {
+	out := []string{}
+	for _, f := range []struct {
+		name string
+		set  bool
+	}{{"name", in.Name != nil}, {"description", in.Description != nil}, {"url", in.URL != nil},
+		{"tags", in.Tags != nil}, {"auth", in.Auth != nil}, {"enabled", in.Enabled != nil}} {
+		if f.set {
+			out = append(out, f.name)
+		}
+	}
+	if in.Enabled != nil && !*in.Enabled {
+		out[len(out)-1] = "disabled"
+	}
+	return out
 }
 
 // serverResult is a server plus the outcome of the sync that followed a change.
@@ -183,6 +269,9 @@ func (in serverInput) applyTo(srv *store.Server) error {
 	}
 	if in.Enabled != nil {
 		srv.Enabled = *in.Enabled
+	}
+	if strings.ContainsAny(srv.URL, "{}") {
+		return badRequest("fill in the {placeholders} in the url")
 	}
 	u, err := url.Parse(srv.URL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
@@ -226,6 +315,7 @@ func (a *api) createServer(r *http.Request) (any, error) {
 	if in.Enabled != nil {
 		return nil, badRequest("enabled can only be set on an existing server")
 	}
+	from(r).target = *in.Slug
 	srv := store.Server{Slug: *in.Slug, Name: *in.Slug}
 	if err := in.applyTo(&srv); err != nil {
 		return nil, err
@@ -262,6 +352,7 @@ func (a *api) updateServer(r *http.Request) (any, error) {
 	if err := a.store.UpdateServer(r.Context(), srv, value); err != nil {
 		return nil, err
 	}
+	defer func() { from(r).target = fmt.Sprintf("%s: %s", srv.Slug, strings.Join(in.fields(), ", ")) }()
 	if !srv.Enabled {
 		a.pool.DropServer(srv.ID)
 		return a.server(r)
@@ -285,6 +376,7 @@ func (a *api) deleteServer(r *http.Request) (any, error) {
 }
 
 func (a *api) syncServer(r *http.Request) (any, error) {
+	from(r).target = r.PathValue("server")
 	return a.sync(r.Context(), r.PathValue("server"))
 }
 
@@ -316,6 +408,7 @@ func (a *api) approveTool(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	from(r).target = upstream.ToolName(srv.Slug, r.PathValue("tool"))
 	return nil, a.store.ApproveTool(r.Context(), srv.ID, r.PathValue("tool"), in.Hash)
 }
 
@@ -333,6 +426,7 @@ func (a *api) updateTool(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	from(r).target = fmt.Sprintf("%s: %t", upstream.ToolName(srv.Slug, r.PathValue("tool")), *in.RequiresApproval)
 	return nil, a.store.SetGuarded(r.Context(), srv.ID, r.PathValue("tool"), *in.RequiresApproval)
 }
 
@@ -341,7 +435,8 @@ func (a *api) decide(r *http.Request, approve bool) error {
 	if err != nil {
 		return badRequest("the approval id must be a number")
 	}
-	return a.store.Decide(r.Context(), id, approve, a.approvalTTL)
+	from(r).target, err = a.store.Decide(r.Context(), id, approve, from(r).admin.Name, a.approvalTTL)
+	return err
 }
 
 var agentName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
@@ -365,6 +460,7 @@ func (a *api) createAgent(r *http.Request) (any, error) {
 	if in.RatePerMinute < 1 || in.RatePerMinute > maxRate {
 		return nil, badRequest("ratePerMinute must be from 1 to %d", maxRate)
 	}
+	from(r).target = in.Name
 	key, err := a.store.CreateAgent(r.Context(), in.Name, in.RatePerMinute)
 	if err != nil {
 		return nil, err
@@ -424,24 +520,64 @@ func (a *api) setGrants(r *http.Request) (any, error) {
 	if err := a.store.SetGrants(r.Context(), agent.ID, srv.ID, *in.Tools); err != nil {
 		return nil, err
 	}
-	return a.agent(r)
+	agent, err = a.agent(r)
+	from(r).target = fmt.Sprintf("%s on %s: %s", agent.Name, srv.Slug, cmp.Or(strings.Join(*in.Tools, ", "), "none"))
+	return agent, err
+}
+
+func (a *api) createAdmin(r *http.Request) (any, error) {
+	var in struct {
+		Name string     `json:"name"`
+		Role store.Role `json:"role"`
+	}
+	if err := decode(r, &in); err != nil {
+		return nil, err
+	}
+	if !agentName.MatchString(in.Name) || strings.EqualFold(in.Name, root) {
+		return nil, badRequest("name must be 1 to 64 letters, digits, dots, hyphens or underscores, and not root")
+	}
+	if !in.Role.Valid() {
+		return nil, badRequest("role must be viewer, approver or admin")
+	}
+	from(r).target = fmt.Sprintf("%s: %s", in.Name, in.Role)
+	token, err := a.store.CreateAdmin(r.Context(), in.Name, in.Role)
+	return map[string]any{"name": in.Name, "role": in.Role, "token": token}, err
+}
+
+func (a *api) deleteAdmin(r *http.Request) (any, error) {
+	from(r).target = r.PathValue("admin")
+	return nil, a.store.DeleteAdmin(r.Context(), r.PathValue("admin"))
+}
+
+func (a *api) changes(r *http.Request) (any, error) {
+	before, limit, err := page(r)
+	if err != nil {
+		return nil, err
+	}
+	return a.store.Changes(r.Context(), before, limit)
+}
+
+// page reads the limit and before parameters of a log.
+func page(r *http.Request) (before int64, limit int, err error) {
+	limit = 100
+	if s := r.FormValue("limit"); s != "" {
+		if limit, err = strconv.Atoi(s); err != nil || limit < 1 || limit > 1000 {
+			return 0, 0, badRequest("limit must be from 1 to 1000")
+		}
+	}
+	if s := r.FormValue("before"); s != "" {
+		if before, err = strconv.ParseInt(s, 10, 64); err != nil || before < 1 {
+			return 0, 0, badRequest("before must be an id from the log")
+		}
+	}
+	return before, limit, nil
 }
 
 func (a *api) calls(r *http.Request) (any, error) {
-	f := store.CallFilter{Agent: r.FormValue("agent"), Server: r.FormValue("server"), Status: r.FormValue("status"), Limit: 100}
-	if s := r.FormValue("limit"); s != "" {
-		n, err := strconv.Atoi(s)
-		if err != nil || n < 1 || n > 1000 {
-			return nil, badRequest("limit must be from 1 to 1000")
-		}
-		f.Limit = n
+	before, limit, err := page(r)
+	if err != nil {
+		return nil, err
 	}
-	if s := r.FormValue("before"); s != "" {
-		n, err := strconv.ParseInt(s, 10, 64)
-		if err != nil || n < 1 {
-			return nil, badRequest("before must be a call id")
-		}
-		f.Before = n
-	}
+	f := store.CallFilter{Agent: r.FormValue("agent"), Server: r.FormValue("server"), Status: r.FormValue("status"), Before: before, Limit: limit}
 	return a.store.Calls(r.Context(), f)
 }

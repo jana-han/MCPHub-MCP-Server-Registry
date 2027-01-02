@@ -5,6 +5,8 @@ services:
     environment:
       MCPHUB_ADMIN_TOKEN: ${MCPHUB_ADMIN_TOKEN:?run openssl rand -hex 32}
       MCPHUB_SECRET_KEY: ${MCPHUB_SECRET_KEY:?run openssl rand -hex 32}
+      MCPHUB_PUBLIC_URL: ${MCPHUB_PUBLIC_URL:-}
+      MCPHUB_WEBHOOK_URL: ${MCPHUB_WEBHOOK_URL:-}
     # Loopback only. Put a TLS reverse proxy in front before exposing it.
     ports: ["127.0.0.1:8080:8080"]
     volumes: ["data:/data"]

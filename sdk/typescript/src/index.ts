@@ -10,6 +10,8 @@ export interface Server {
   /** Name of the credential header sent upstream. The value is never returned. */
   authHeader?: string;
   enabled: boolean;
+  /** The hub is signed in with OAuth, which is done in the dashboard. */
+  oauth: boolean;
   health: "unknown" | "healthy" | "unhealthy";
   lastError?: string;
   lastCheckedAt?: string;
@@ -31,6 +33,19 @@ export interface ServerInput {
   description?: string;
   tags?: string[];
   auth?: { header: string; value: string };
+}
+
+/** A server in a public registry, as its publisher describes it. */
+export interface Listing {
+  name: string;
+  title?: string;
+  description: string;
+  version: string;
+  website?: string;
+  repository?: string;
+  /** May have {placeholders} to fill in. */
+  url: string;
+  headers?: { name: string; description?: string; required: boolean }[];
 }
 
 export type ServerUpdate = Partial<Omit<ServerInput, "slug">> & { enabled?: boolean };
@@ -67,6 +82,8 @@ export interface Approval {
   arguments: string;
   /** "approved" lets the agent make the call once; it is then "used". */
   status: "pending" | "approved" | "rejected" | "used";
+  /** The admin who decided. */
+  decidedBy?: string;
   createdAt: string;
   expiresAt: string;
 }
@@ -80,6 +97,24 @@ export interface Call {
   status: CallStatus;
   latencyMs: number;
   error?: string;
+}
+
+/** Each role includes the ones before it. */
+export type Role = "viewer" | "approver" | "admin";
+
+export interface Admin {
+  name: string;
+  role: Role;
+  createdAt: string;
+}
+
+/** One thing an admin did. */
+export interface Change {
+  id: number;
+  at: string;
+  admin: string;
+  action: string;
+  target: string;
 }
 
 export interface Stats {
@@ -140,6 +175,15 @@ export class McpHubAdmin {
     return this.#request("POST", path`servers/${slug}/sync`);
   }
 
+  /** Forget the OAuth sign-in to a server. */
+  signOutServer(slug: string): Promise<void> {
+    return this.#request("DELETE", path`servers/${slug}/oauth`);
+  }
+  /** Search the public registry by name. A page can be empty and still have a `next`. */
+  searchRegistry(filter: { q?: string; cursor?: string } = {}): Promise<{ servers: Listing[]; next?: string }> {
+    return this.#request("GET", `registry${search(filter)}`);
+  }
+
   tools(filter: { server?: string; q?: string } = {}): Promise<Tool[]> {
     return this.#request("GET", `tools${search(filter)}`);
   }
@@ -181,6 +225,25 @@ export class McpHubAdmin {
   /** Replace what an agent may call on a server: ["*"] for all, [] for none. */
   setGrants(agent: string, server: string, tools: string[]): Promise<Agent> {
     return this.#request("PUT", path`agents/${agent}/grants/${server}`, { tools });
+  }
+
+  /** Who this token belongs to. */
+  me(): Promise<Admin> {
+    return this.#request("GET", "me");
+  }
+  admins(): Promise<Admin[]> {
+    return this.#request("GET", "admins");
+  }
+  /** The token is returned once and cannot be read again. */
+  createAdmin(input: { name: string; role: Role }): Promise<{ name: string; role: Role; token: string }> {
+    return this.#request("POST", "admins", input);
+  }
+  deleteAdmin(name: string): Promise<void> {
+    return this.#request("DELETE", path`admins/${name}`);
+  }
+  /** What admins did, newest first. Pass the last id as `before` for the next page. */
+  changes(filter: { limit?: number; before?: number } = {}): Promise<Change[]> {
+    return this.#request("GET", `changes${search(filter)}`);
   }
 
   /** The call log, newest first. Pass the last id as `before` for the next page. */

@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- OAuth: sign in to an upstream server from the dashboard. Tokens are encrypted and refreshed.
+- Registry page: search the public MCP Registry and register a server from it.
+- Named admins, each with a token and a role: viewer, approver or admin. `MCPHUB_ADMIN_TOKEN` still
+  works, as the admin called root.
+- A log of what admins changed, and who decided on each call.
+- Webhook notifications when a call needs approval, a tool needs review or a server stops answering.
+- New settings `MCPHUB_PUBLIC_URL`, `MCPHUB_WEBHOOK_URL` and `MCPHUB_REGISTRY_URL`. Set the first if
+  you open the dashboard anywhere but `http://localhost:8080`.
+
 ## 0.2.0
 
 - Human approval: mark a tool "Ask before each call", and each call waits for an admin to approve

@@ -115,6 +115,18 @@ test("register, grant, call, audit, revoke", async () => {
   await client.close();
 });
 
+test("a named admin has a role, and changes are logged", async () => {
+  const { token: key } = await admin.createAdmin({ name: "ada", role: "viewer" });
+  const ada = new McpHubAdmin({ baseUrl, token: key });
+  assert.equal((await ada.me()).role, "viewer");
+  await ada.servers();
+  await assert.rejects(ada.deleteServer("shop"), (e: McpHubError) => e.status === 403);
+  assert.deepEqual((await admin.admins()).map((a) => a.name), ["ada"]);
+  await admin.deleteAdmin("ada");
+  await assert.rejects(ada.me(), (e: McpHubError) => e.status === 401);
+  assert.deepEqual((await admin.changes({ limit: 1 })).map((c) => [c.admin, c.action, c.target]), [["root", "delete admin", "ada"]]);
+});
+
 test("errors carry the status and the hub's message", async () => {
   await assert.rejects(admin.server("no/such server"), (e: McpHubError) => e.status === 404 && e.message === "not found");
   await assert.rejects(new McpHubAdmin({ baseUrl, token: "wrong" }).stats(), (e: McpHubError) => e.status === 401);
